@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Codex Remote · 远程连接</title
+  ><link rel="stylesheet" href="/style.css" />
+  <script defer src="/qrcode.js"></script>
+  <script defer src="/app.js"></script>
+  <body>
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="remote" viewBox="0 0 24 24">
+        <path d="M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8.5 8.5a5 5 0 0 0 0 7m7-7a5 5 0 0 1 0 7"/>
+        <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>
+      </symbol>
+      <symbol id="phone" viewBox="0 0 24 24">
+        <rect x="5" y="2.25" width="14" height="19.5" rx="3.75"/><path d="M10.5 17.5h3"/>
+      </symbol>
+      <symbol id="wifi" viewBox="0 0 24 24">
+        <path d="M2.5 8a15 15 0 0 1 19 0M6 12a9.5 9.5 0 0 1 12 0M9.3 16a4.5 4.5 0 0 1 5.4 0"/>
+        <circle cx="12" cy="20" r="1.65" fill="currentColor" stroke="none"/>
+      </symbol>
+      <symbol id="lock" viewBox="0 0 24 24">
+        <rect x="4" y="10" width="16" height="11.5" rx="3.5"/><path d="M7.5 10V7a4.5 4.5 0 0 1 9 0v3M12 14.8v1.9"/>
+      </symbol>
+      <symbol id="shield" viewBox="0 0 24 24">
+        <path d="M12 2.25Q8 4.5 3.5 5v5.25Q3.5 18 12 22q8.5-4 8.5-11.75V5Q16 4.5 12 2.25ZM8.75 11.75l2.25 2.3 4.5-4.55"/>
+      </symbol>
+      <symbol id="copy" viewBox="0 0 24 24">
+        <rect x="8.5" y="8.5" width="13" height="13" rx="3.5"/><path d="M15 4q-1-1.5-3-1.5H6A3.5 3.5 0 0 0 2.5 6v6q0 2 1.5 3"/>
+      </symbol>
+      <symbol id="globe" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9.5"/><path d="M12 2.5c-5.5 4-5.5 15 0 19 5.5-4 5.5-15 0-19ZM3 12h18"/>
+      </symbol>
+      <symbol id="mac" viewBox="0 0 24 24">
+        <rect x="2" y="3.5" width="20" height="13.5" rx="3.25"/><path d="M12 17v4m-4 0h8"/>
+      </symbol>
+      <symbol id="scan" viewBox="0 0 24 24">
+        <path d="M2.5 8V6A3.5 3.5 0 0 1 6 2.5h2m8 0h2A3.5 3.5 0 0 1 21.5 6v2m0 8v2a3.5 3.5 0 0 1-3.5 3.5h-2m-8 0H6A3.5 3.5 0 0 1 2.5 18v-2M5 12h14"/>
+      </symbol>
+    </svg>
+    <aside>
+      <div class="brand"><img class="logo" src="/brand.svg" alt="" />Codex Remote</div>
+      <nav aria-label="设置分类">
+        <h2>连接</h2>
+        <button data-go="home" aria-current="page"><i class="blue"><svg><use href="#remote"/></svg></i>远程连接</button>
+        <button data-go="paired"><i class="violet"><svg><use href="#phone"/></svg></i>配对设备<span id="count"></span></button>
+        <h2>网络与安全</h2>
+        <button data-go="settings"><i class="cyan"><svg><use href="#wifi"/></svg></i>局域网</button>
+        <button data-go="security"><i class="orange"><svg><use href="#lock"/></svg></i>访问密码</button>
+        <button data-go="transport"><i class="green"><svg><use href="#shield"/></svg></i>网页 HTTPS</button>
+      </nav>
+      <footer><svg><use href="#mac"/></svg><div><b id="computer">我的 Mac</b><small id="version">Codex Remote</small></div></footer>
+    </aside>
+    <main>
+      <header>
+        <h1 id="title">远程连接</h1>
+        <span id="state" role="status">检查中</span>
+      </header>
+      <p role="alert" id="error"></p>
+      <div id="content">
+        <section id="home" data-page>
+          <div id="live" hidden>
+            <div class="pair">
+              <svg id="waves" aria-hidden="true" viewBox="0 0 610 230" preserveAspectRatio="none"></svg>
+              <div class="intro">
+                <h2>连接手机</h2>
+                <p>用手机相机扫描二维码，<br>在浏览器中输入一次性配对码。</p>
+                <div id="pin"></div>
+                <small id="expires"></small>
+                <button id="rotate" class="primary">生成配对码</button>
+              </div>
+              <div id="qr" aria-label="手机访问地址二维码"></div>
+            </div>
+            <h2 class="caption">连接信息</h2>
+            <div class="group info">
+              <div class="line"><svg><use href="#globe"/></svg>网页地址<span id="url"></span><button type="button" id="copyURL" title="复制地址" aria-label="复制地址"><svg><use href="#copy"/></svg></button></div>
+              <button data-go="security"><svg><use href="#lock"/></svg>访问密码<span id="authSummary"></span></button>
+              <button data-go="transport"><svg><use href="#shield"/></svg>网页协议<span id="scheme"></span></button>
+            </div>
+            <div class="actions"><small>关闭窗口后，服务仍在菜单栏运行。</small><button id="stop">停止服务</button></div>
+          </div>
+          <div id="offline" hidden>
+            <img class="logo" src="/brand.svg" alt="" />
+            <h2>远程连接未开启</h2>
+            <p>选择 Mac 的网络接口，即可连接手机。</p>
+            <button class="primary" data-go="settings">前往局域网设置</button>
+          </div>
+        </section>
+        <section id="paired" data-page hidden>
+          <h2 class="caption" id="deviceTitle">已配对设备</h2>
+          <div class="group" id="devices"></div>
+          <p class="footnote" id="deviceHint">撤销授权后，该设备必须重新配对才能访问这台 Mac。</p>
+          <h2 class="caption">桌面会话</h2>
+          <div class="group"><div class="line"><svg><use href="#mac"/></svg><span id="desktop"></span></div></div>
+        </section>
+    <form id="settings" class="panel" data-page hidden>
+      <div class="feature"><i class="cyan"><svg><use href="#wifi"/></svg></i><div><h2>网络接口</h2><small>选择手机所在网络的 Wi-Fi 或以太网地址。</small></div></div>
+      <section class="group">
+        <label
+          >网卡<select id="host" required></select
+          ><button type="button" id="refresh">刷新</button></label
+        >
+        <label
+          >网页端口<input type="number" id="webPort" min="1024" max="65535" required value="47832"
+        /></label>
+        <details>
+          <summary>高级设置</summary>
+          <label>网关端口<input id="port" type="number" min="1024" max="65535" required value="9443" /></label>
+          <label>电脑名称<input id="name" maxlength="60" value="Mac" /></label>
+          <label>Codex 路径<input id="codexBinary" placeholder="自动检测" /></label>
+          <label>允许选择全部聊天<input type="checkbox" id="all" checked /></label>
+          <textarea rows="4" aria-label="授权聊天 ID" id="ids" placeholder="每行一个授权聊天 ID"></textarea>
+          <button type="button" id="native">显示原生客户端配对码</button>
+          <div id="nativeQR"></div>
+        </details>
+        <p>
+          <small>启动时会尝试恢复上次使用的地址。HTTP 会明文传输数据，请仅在可信的私人网络中使用。</small>
+        </p>
+        <button id="start" class="primary">启用局域网访问</button>
+      </section>
+    </form>
+    <section id="security" class="panel" data-page hidden>
+      <div class="feature"><i class="orange"><svg><use href="#lock"/></svg></i><div><h2>二次验证</h2><small>开启后，已配对的设备也需要密码才能访问聊天。</small></div></div>
+      <div class="group">
+      <label>配对后还需密码登录<input type="checkbox" id="requirePassword" /></label>
+      <small id="passwordState"></small>
+      <form id="passwordForm" hidden>
+        <div id="passwordFields">
+          <label>访问密码<input id="newPassword" type="password" autocomplete="new-password" placeholder="至少 12 个字符" maxlength="512" /></label>
+          <label>确认密码<input id="confirmPassword" type="password" autocomplete="new-password" placeholder="再次输入" maxlength="512" /></label>
+          <details>
+            <summary>公网反向代理（可选）</summary>
+            <label>公网地址<input id="publicOrigin" type="url" placeholder="https://公网 IP 或域名" /></label>
+            <small>填写后仅在本机 127.0.0.1:47833 接收代理转发。填写 HTTP 或 HTTPS 地址，不含路径。公网建议在代理配置 HTTPS 证书，请勿直接映射局域网或管理端口。</small>
+          </details>
+        </div>
+        <p><small id="passwordNotice"></small></p>
+        <button class="primary" id="savePassword">保存访问密码</button>
+      </form>
+      <p role="status" id="passwordResult"></p>
+      </div>
+      <p class="footnote">浏览器可通过密码管理器保存密码。登录最长有效 12 小时，重启服务后需要重新登录。</p>
+    </section>
+    <section id="transport" class="panel" data-page hidden>
+      <div class="feature"><i class="green"><svg><use href="#shield"/></svg></i><div><h2>传输加密</h2><small>使用自己的证书保护手机和这台 Mac 之间的连接。</small></div></div>
+      <div class="group">
+      <form id="tlsForm">
+        <label>使用自己的证书<input type="checkbox" id="tlsEnabled" /></label>
+        <p><small id="tlsStatus"></small></p>
+        <div id="tlsFields" hidden>
+          <label>证书链<input id="cert" placeholder="/路径/fullchain.pem" /><button type="button" id="chooseCert">选择…</button></label>
+          <label>私钥<input id="key" placeholder="/路径/privkey.pem" /><button type="button" id="chooseKey">选择…</button></label>
+          <label>域名<input id="domain" placeholder="可选，填写证书对应的 DDNS 域名" /></label>
+          <small>使用 PEM 证书链和未加密的私钥。仅保存文件路径。换证后请重新应用。留空域名时使用网卡 IP。</small>
+        </div>
+        <button class="primary" id="applyTls" hidden>应用网页协议</button>
+        <p id="tlsResult" role="status"></p>
+      </form>
+      <details id="webCert" hidden><summary>局域网网页证书 SHA-256</summary><small id="webFingerprint"></small></details>
+      </div>
+      <p class="footnote">更换协议或域名后，手机需要使用新地址重新配对。</p>
+    </section>
+      </div>
+    </main>
+  </body>
+</html>

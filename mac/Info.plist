@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Codex Remote</string>
+<key>NSHumanReadableCopyright</key><string>Copyright © 2026 k7212519</string>
+<key>CFBundleExecutable</key><string>CodexRemote</string>
+<key>CFBundleIdentifier</key><string>dev.k7212519.codexremote</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
+<key>LSUIElement</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>允许同一局域网的手机连接这台 Mac。</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict></plist>

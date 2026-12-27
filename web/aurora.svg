@@ -1,0 +1,22 @@
+<svg viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <linearGradient id="sky" x1="0" y1=".8" x2="1" y2=".1"><stop stop-color="#2a3fde"/><stop offset=".42" stop-color="#61baff"/><stop offset=".7" stop-color="#c8e6ff"/><stop offset="1" stop-color="#ffdddb"/></linearGradient>
+ <linearGradient id="ridge" x2=".15" y2="1"><stop stop-color="#ffebff"/><stop offset=".17" stop-color="#c5b3ff"/><stop offset=".47" stop-color="#8b7cfb"/><stop offset="1" stop-color="#3d51db"/></linearGradient>
+ <linearGradient id="ice" x1=".12" y1=".1" x2=".92" y2=".8"><stop stop-color="#1f6ded"/><stop offset=".24" stop-color="#46c5ff"/><stop offset=".46" stop-color="#d0fbff"/><stop offset=".65" stop-color="#5eaaff"/><stop offset="1" stop-color="#6035db"/></linearGradient>
+ <linearGradient id="lake" x1=".34" y1="0" x2=".52" y2="1"><stop stop-color="#e7fcff"/><stop offset=".13" stop-color="#68d8ff"/><stop offset=".43" stop-color="#3292fe"/><stop offset="1" stop-color="#2949c3"/></linearGradient>
+ <linearGradient id="deep" x1=".2" y1="0" x2=".82" y2=".78"><stop stop-color="#5667f6"/><stop offset=".34" stop-color="#3330bd"/><stop offset=".64" stop-color="#1469e4"/><stop offset=".91" stop-color="#52c7ff"/><stop offset="1" stop-color="#a69cff"/></linearGradient>
+ <radialGradient id="glow"><stop stop-color="#fff3ed"/><stop offset="1" stop-color="#ffdfff" stop-opacity="0"/></radialGradient>
+ <filter id="soft"><feGaussianBlur stdDeviation="28"/></filter>
+</defs>
+<path fill="url(#sky)" d="M0 0h1600v1000H0z"/>
+<ellipse fill="url(#glow)" cx="960" cy="145" rx="620" ry="330"/>
+<path d="M200 710C725 295 1100 490 1400 107Q1530 -46 1670 -120V1060H200Z" fill="url(#ridge)"/>
+<path fill="#fff5" filter="url(#soft)" d="M1153 347Q1450 110 1610 46Q1423 197 1396 334Z"/>
+<path d="M-60 140C193 166 330 439 569 472C1083 550 1135 196 1670 432L1620 1050H-50Z" fill="url(#ice)"/>
+<path d="M-80 95C230 158 121 539 638 580C1065 614 1318 155 1740 309L1600 1040H-80Z" fill="url(#lake)" stroke="#fff" stroke-opacity=".42" stroke-width="2"/>
+<path fill="url(#deep)" d="M-100 276C198 408 107 684 670 692S1274 267 1700 565V1060H-100Z"/>
+<path d="M-60 274C198 408 107 684 670 692S1274 267 1700 565" stroke="#d9faff" stroke-width="19" fill="none" filter="url(#soft)"/>
+<path fill="url(#ridge)" d="M810 1040C1220 904 1340 440 1710 588L1620 1020Z"/>
+<path fill="url(#ice)" d="M-100 642Q230 504 569 1010H-100Z" opacity=".59"/>
+<path fill="url(#deep)" d="M-100 651Q230 518 498 1020H-100Z"/>
+</svg>
