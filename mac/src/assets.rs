@@ -1,18 +1,6 @@
 use crate::*;
 use std::io::Read;
-const FILES: &[&str] = &[
-    "app.js",
-    "aurora.svg",
-    "capture.js",
-    "core.js",
-    "devices.svg",
-    "index.html",
-    "notifications.js",
-    "preview.js",
-    "style.css",
-    "voice.js",
-    "word.js",
-];
+const FILES: &[&str] = include!("web_files.in");
 fn text(p: &Path) -> Result<String> {
     let f = fs::OpenOptions::new()
         .read(true)
@@ -97,7 +85,11 @@ pub fn asset(dir: &Path, src: &Path, path: &str, password: bool) -> Result<Respo
             .into_response());
     }
     ensure!(FILES.contains(&name), "unknown");
-    let pointer = identity::read(&dir.join("current.json"), Value::Null).unwrap_or_default();
+    let pointer = if pin.is_none() {
+        identity::read(&dir.join("current.json"), Value::Null).unwrap_or_default()
+    } else {
+        Value::Null
+    };
     let mut id = pin
         .map(|p| p.0)
         .or_else(|| pointer["active"].as_str())

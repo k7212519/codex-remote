@@ -1,5 +1,5 @@
 use crate::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
+pub const MAX_FILE: usize = 32 << 20;
 fn invalid() -> Failure {
     err(400, "文件名、路径或格式无效")
 }
@@ -87,6 +87,25 @@ struct File {
     expires: i64,
     digest: String,
 }
+impl File {
+    // Recheck staged files in chunks, including their size and type.
+    fn unchanged(&self) -> Api<bool> {
+        use std::io::Read;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&self.path)
+            .map_err(|_| invalid())?;
+        let meta = file.metadata().map_err(|_| invalid())?;
+        if !meta.is_file() || self.descriptor["size"] != meta.len() {
+            return Ok(false);
+        }
+        let mut digest = Sha256::new();
+        let size =
+            std::io::copy(&mut file.take(meta.len() + 1), &mut digest).map_err(|_| invalid())?;
+        Ok(size == meta.len() && format!("{:x}", digest.finalize()) == self.digest)
+    }
+}
 impl Drop for File {
     fn drop(&mut self) {
         if self.expires != 0 {
@@ -101,12 +120,11 @@ impl Uploads {
     pub fn revoke(&mut self, s: &str) {
         self.0.retain(|_, f| f.owner != s)
     }
-    pub fn put(&mut self, s: &str, id: &str, name: &str, data: &str) -> Api<Value> {
+    pub fn put(&mut self, s: &str, id: &str, name: &str, bytes: &[u8]) -> Api<Value> {
         let kind = kind(name)?;
-        let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
         self.0.retain(|_, f| f.expires > now());
         if bytes.is_empty()
-            || bytes.len() > 32 << 20
+            || bytes.len() > MAX_FILE
             || self.0.len() >= 256
             || self
                 .0
@@ -125,7 +143,7 @@ impl Uploads {
         let dir = root.join("attachments/codex-remote").join(&key);
         let path = dir.join(name);
         identity::private(&dir)
-            .and_then(|_| identity::save(&path, &bytes))
+            .and_then(|_| identity::save(&path, bytes))
             .map_err(|_| invalid())?;
         let descriptor = json!({"id":key,"kind":kind,"name":name,"size":bytes.len()});
         self.0.insert(
@@ -136,7 +154,7 @@ impl Uploads {
                 path,
                 expires: now() + 3600000,
                 descriptor: descriptor.clone(),
-                digest: hash(&bytes),
+                digest: hash(bytes),
             },
         );
         Ok(descriptor)
@@ -167,7 +185,7 @@ impl Uploads {
                 .get(k)
                 .filter(|f| f.owner == s && f.thread == id && f.expires > now())
                 .ok_or_else(invalid)?;
-            if found.contains(&k) || hash(&fs::read(&f.path).map_err(|_| invalid())?) != f.digest {
+            if found.contains(&k) || !f.unchanged()? {
                 return Err(invalid());
             }
             found.push(k)
@@ -298,7 +316,7 @@ pub fn references(text: &str, parts: &[Value]) -> Vec<Value> {
     }
     files
 }
-pub fn download(turns: &[Value], key: &str, cwd: &str) -> Api<Value> {
+pub fn download(turns: &[Value], key: &str, cwd: &str) -> Api<Vec<u8>> {
     use std::io::Read;
     let files = turns
         .iter()
@@ -322,17 +340,17 @@ pub fn download(turns: &[Value], key: &str, cwd: &str) -> Api<Value> {
         .open(resolved)
         .map_err(|_| invalid())?;
     let metadata = f.metadata().map_err(|_| invalid())?;
-    if !metadata.is_file() || metadata.len() > 32 << 20 {
+    if !metadata.is_file() || metadata.len() > MAX_FILE as u64 {
         return Err(invalid());
     }
-    let mut buf = vec![];
+    let mut buf = Vec::with_capacity(metadata.len() as usize + 1);
     f.take(metadata.len() + 1)
         .read_to_end(&mut buf)
         .map_err(|_| invalid())?;
     if buf.len() as u64 != metadata.len() {
         return Err(invalid());
     }
-    Ok(json!(STANDARD.encode(buf)))
+    Ok(buf)
 }
 #[test]
 fn authorized_reference() {
@@ -349,9 +367,34 @@ fn authorized_reference() {
     assert_eq!(files.len(), 1);
     let turns = [json!({"timeline":[{"files":files}]})];
     assert!(download(&turns, "bad", cwd).is_err());
-    assert_eq!(
-        download(&turns, &hash(b"notes.txt"), cwd).unwrap(),
-        "bm90ZQ=="
-    );
+    assert_eq!(download(&turns, &hash(b"notes.txt"), cwd).unwrap(), b"note");
     assert!(references("text without links", &[]).is_empty());
+}
+
+#[test]
+fn staged_attachment_checks_owner_thread_and_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    fs::write(&path, b"note").unwrap();
+    let mut uploads = Uploads::default();
+    uploads.0.insert(
+        "key".into(),
+        File {
+            owner: "a".into(),
+            thread: "thread".into(),
+            path: path.clone(),
+            descriptor: json!({"size":4}),
+            expires: now() + 60000,
+            digest: hash(b"note"),
+        },
+    );
+    let keys = json!(["key"]);
+    assert!(uploads.take("b", "thread", &keys).is_err());
+    assert!(uploads.take("a", "other", &keys).is_err());
+    assert!(uploads.take("a", "thread", &json!(["key", "key"])).is_err());
+    fs::write(&path, b"edit").unwrap();
+    assert!(uploads.take("a", "thread", &keys).is_err());
+    fs::write(&path, b"note").unwrap();
+    assert_eq!(uploads.take("a", "thread", &keys).unwrap(), vec![path]);
+    assert!(uploads.take("a", "thread", &keys).is_err());
 }

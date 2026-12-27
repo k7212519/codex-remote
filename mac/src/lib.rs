@@ -1,4 +1,5 @@
 mod access;
+mod accounts;
 mod assets;
 mod config;
 mod control;
@@ -92,9 +93,11 @@ struct App {
     root: PathBuf,
     base: PathBuf,
     token: String,
+    accounts_token: String,
     origin: String,
     foreground: bool,
     active: Mutex<Option<Runtime>>,
+    accounts: Mutex<accounts::State>,
     events: std::sync::Mutex<Vec<Value>>,
     shutdown: Notify,
 }
@@ -183,11 +186,17 @@ async fn admin(
         };
         return Ok(([("content-type",mime),("cache-control","no-store"),("referrer-policy","no-referrer"),("x-content-type-options","nosniff"),("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'; base-uri 'none'")],data).into_response());
     }
-    if !equal(
-        header(&h, "authorization"),
-        &format!("Bearer {}", app.token),
-    ) {
+    // Browser settings URLs (including MCP links) never carry the native account capability.
+    let token = if route == "/api/accounts" {
+        &app.accounts_token
+    } else {
+        &app.token
+    };
+    if !equal(header(&h, "authorization"), &format!("Bearer {token}")) {
         return Err(err(401, "请重新打开设置页面"));
+    }
+    if method == Method::POST && route == "/api/accounts" {
+        return accounts::handle(&app, object(&h, &body)?).await.map(reply);
     }
     let mut active = app.active.lock().await;
     if method == Method::GET && route == "/api/status" {
@@ -249,8 +258,20 @@ async fn admin(
                 if input["mode"] != input["config"]["mode"] {
                     return Err(err(400, "网络方式不一致"));
                 }
+                let path = app.root.join("config.local.json");
+                let previous =
+                    identity::read(&path, Value::Null).map_err(|_| err(500, "配置读取失败"))?;
                 config::save(&app.root, &input["config"])?;
-                app.start(&mut active).await?;
+                if let Err(error) = app.start(&mut active).await {
+                    // Runtime::start restores the old listener. Restore its persisted settings too.
+                    if previous.is_null() {
+                        fs::remove_file(path).map_err(|_| err(500, "启动失败，无法撤销配置"))?;
+                    } else {
+                        identity::save(&path, previous.to_string().as_bytes())
+                            .map_err(|_| err(500, "启动失败，无法恢复原配置"))?;
+                    }
+                    return Err(error);
+                }
                 let _ = identity::save(
                     &app.root.join("resume-lan.local.json"),
                     input["config"]["host"].to_string().as_bytes(),
@@ -385,16 +406,18 @@ pub async fn run(menu: bool) -> Result<()> {
         root,
         base,
         token: identity::random::<32>(),
+        accounts_token: identity::random::<32>(),
         origin: format!("http://{}", listener.local_addr()?),
         foreground,
         events: Default::default(),
         active: Mutex::new(None),
+        accounts: Default::default(),
         shutdown: Notify::new(),
     });
     identity::save(
         &endpoint,
         &serde_json::to_vec(
-            &json!({"origin":app.origin,"token":app.token,"pid":std::process::id()}),
+            &json!({"origin":app.origin,"token":app.token,"accountsToken":app.accounts_token,"pid":std::process::id()}),
         )?,
     )?;
     if menu || args.iter().any(|v| v == "--menu") {
@@ -405,6 +428,7 @@ pub async fn run(menu: bool) -> Result<()> {
             }
         }
     }
+    tokio::spawn(accounts::scheduler(app.clone()));
     if show {
         reveal(&app.origin, &app.token)
     }

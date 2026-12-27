@@ -107,6 +107,9 @@ fn read(root: &Path) -> Api<Value> {
         json!({"mode":"existing","host":if c["mode"]=="existing"{c["host"].as_str().unwrap_or("")}else{""},"port":c["port"],"webPort":c["webPort"].as_u64().unwrap_or(47832),"name":c["name"],"threads":threads,"allowSelectedChats":c.get("allowSelectedChats").cloned().unwrap_or(json!(threads.is_empty())),"codexBinary":c["codexBinary"]}),
     )
 }
+pub fn account_binary(root: &Path) -> Api<PathBuf> {
+    binary(read(root)?["codexBinary"].as_str().unwrap_or(""))
+}
 pub fn settings(root: &Path) -> Api<Value> {
     Ok(json!({"config":read(root)?,"addresses":addresses(),"detectedCodexBinary":binary("").ok()}))
 }

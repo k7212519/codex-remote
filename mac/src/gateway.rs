@@ -8,7 +8,6 @@ use axum::{
     http::{Method, Uri},
     routing::any,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use openssl::ssl::Ssl;
 use std::{io::Write, net::IpAddr, os::unix::fs::OpenOptionsExt};
@@ -18,8 +17,20 @@ use tokio::{
 };
 use tokio_openssl::SslStream;
 
-const MAX_FILE: usize = 32 * 1024 * 1024;
-type Receipt = (String, watch::Receiver<Option<Api<Value>>>);
+// Keep results for an hour from submission, including uncertain errors.
+// Under sustained load apply backpressure rather than replaying recent commands.
+struct Receipt {
+    digest: String,
+    result: watch::Receiver<Option<Api<Value>>>,
+    started: std::time::Instant,
+}
+impl Receipt {
+    fn retained(&self) -> bool {
+        self.started.elapsed() < Duration::from_secs(3600)
+            || (self.result.borrow().is_none() && self.result.has_changed().is_ok())
+    }
+}
+const RECEIPT_LIMIT: usize = 2000;
 pub struct Gateway {
     pub config: Value,
     pub identity: Identity,
@@ -27,12 +38,12 @@ pub struct Gateway {
     web_fingerprint: Option<String>,
     web_host: String,
     pub address: String,
-    worker: Worker,
+    pub(crate) worker: Worker,
     root: PathBuf,
     devices: Mutex<Vec<Value>>,
     pairing: Mutex<Pairing>,
     operations: Mutex<HashMap<String, Receipt>>,
-    thread_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    thread_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     updates: Mutex<(i64, Value)>,
     voice: Semaphore,
     transfers: Semaphore,
@@ -49,7 +60,7 @@ impl Pairing {
         Self {
             code: random::<16>(),
             pin: None,
-            until: now() + 600000,
+            until: 0,
             attempts: HashMap::new(),
         }
     }
@@ -221,14 +232,17 @@ impl Gateway {
         let id=d["tokenHash"].as_str()?.get(..24)?;
         Some(json!({"id":id,"name":d["name"],"createdAt":d["createdAt"],"lastSeen":d["lastSeen"],"recentlyOnline":now()-d["lastSeen"].as_i64().unwrap_or(0)<45000}))
     }).collect();
+        let pairing = self.pairing.lock().await;
+        let available = pairing.pin.is_some() && pairing.until > now();
         Ok(
-            json!({"running":true,"pinAvailable":self.pairing.lock().await.pin.is_some(),"webAddress":self.config["webPort"].as_u64().map(|p|format!("{}://{}:{p}",if self.web_fingerprint.is_some() {"https"}else{"http"},self.web_host)),"webFingerprint":self.web_fingerprint,"mode":self.config["mode"],"address":self.address,"fingerprint":self.identity.fingerprint,"deviceId":self.identity.id,"devices":devices,"chats":chats}),
+            json!({"running":true,"pinAvailable":available,"webAddress":self.config["webPort"].as_u64().map(|p|format!("{}://{}:{p}",if self.web_fingerprint.is_some() {"https"}else{"http"},self.web_host)),"webFingerprint":self.web_fingerprint,"mode":self.config["mode"],"address":self.address,"fingerprint":self.identity.fingerprint,"deviceId":self.identity.id,"devices":devices,"chats":chats}),
         )
     }
     pub async fn pairing(&self, rotate: bool, mut network: Value) -> Value {
         let mut p = self.pairing.lock().await;
         if rotate {
             *p = Pairing::new();
+            p.until = now() + 600000;
             p.pin = Some(format!(
                 "{:08}",
                 getrandom::u64().map(|v| v % 100000000).expect("system RNG")
@@ -236,7 +250,9 @@ impl Gateway {
         }
         network["pin"] = json!(p.pin);
         network["address"] = json!(self.address);
-        network["code"] = json!(p.code);
+        if p.until > now() {
+            network["code"] = json!(p.code);
+        }
         network["fingerprint"] = json!(self.identity.fingerprint);
         network["expiresAt"] = json!(
             chrono::DateTime::from_timestamp_millis(p.until)
@@ -294,9 +310,10 @@ impl Gateway {
         let mut next = rows.clone();
         next.push(json!({"temporary":temporary,"name":input["name"].as_str().unwrap_or("网页控制端").chars().take(60).collect::<String>(),"createdAt":now(),"tokenHash":hash(token.as_bytes())}));
         self.persist(&next)?;
-        if by_pin {
-            p.pin = None;
-        }
+        // The displayed PIN and native QR are two representations of one grant.
+        p.pin = None;
+        p.code.clear();
+        p.until = 0;
         *rows = next;
         Ok(
             json!({"token":token,"deviceId":self.identity.id,"deviceName":self.config["name"],"protocol":1}),
@@ -360,17 +377,27 @@ impl Gateway {
         let digest = hash(&serde_json::to_vec(&(op, &args["input"])).unwrap());
         let key = format!("{session}:{key}");
         let mut ops = self.operations.lock().await;
-        let mut rx = if let Some((before, rx)) = ops.get(&key) {
-            if before != &digest {
+        let mut rx = if let Some(receipt) = ops.get(&key) {
+            if receipt.digest != digest {
                 return Err(err(409, "操作编号已被使用"));
             }
-            rx.clone()
+            receipt.result.clone()
         } else {
-            if ops.len() >= 2000 {
-                return Err(err(429, "操作缓存已满"));
+            if ops.len() >= RECEIPT_LIMIT {
+                ops.retain(|_, receipt| receipt.retained());
+                if ops.len() >= RECEIPT_LIMIT {
+                    return Err(err(429, "近期操作过多，请稍后重试"));
+                }
             }
             let (tx, rx) = watch::channel(None);
-            ops.insert(key, (digest, rx.clone()));
+            ops.insert(
+                key,
+                Receipt {
+                    digest,
+                    result: rx.clone(),
+                    started: std::time::Instant::now(),
+                },
+            );
             let mut access_headers = HeaderMap::new();
             if let Some(grant) = headers.get("x-codex-unlock") {
                 access_headers.insert("x-codex-unlock", grant.clone());
@@ -382,13 +409,16 @@ impl Gateway {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let lock = self
-                .thread_locks
-                .lock()
-                .await
-                .entry(thread.clone())
-                .or_default()
-                .clone();
+            let lock = {
+                let mut locks = self.thread_locks.lock().await;
+                locks.retain(|_, v| v.strong_count() != 0);
+                let slot = locks.entry(thread.clone()).or_default();
+                slot.upgrade().unwrap_or_else(|| {
+                    let lock = Arc::new(Mutex::new(()));
+                    *slot = Arc::downgrade(&lock);
+                    lock
+                })
+            };
             tokio::spawn(async move {
                 let _guard = lock.lock().await;
                 let Some(g) = g.upgrade() else { return };
@@ -502,14 +532,30 @@ async fn handle(
         ("DELETE", "session") => return Ok(reply(g.revoke(&session).await?)),
         ("GET", "state") => {
             let mut version = g.worker.version.clone();
-            if query.contains_key("after") {
+            let serial = g.worker.next_version();
+            let mut patch = None;
+            if let Some(after) = query.get("after") {
                 version.borrow_and_update();
-                let _ = timeout(Duration::from_millis(1800), version.changed()).await;
+                let stream = query.get("stream").is_some_and(|v| v == "1")
+                    && query.get("delta").is_some_and(|v| v == "1")
+                    && g.worker.streaming(&session).await;
+                let watch = query.get("window").is_some_and(|v| v == "1")
+                    && query.get("delta").is_some_and(|v| v == "1")
+                    && g.worker.watching_window(&session).await;
+                tokio::select! {
+                    _=version.changed()=>{},
+                    _=tokio::time::sleep(Duration::from_millis(1800))=>{},
+                    result=g.worker.stream_update(&session,after,serial),if stream=>patch=result,
+                    result=g.worker.window_update(&session,after,serial),if watch=>patch=result,
+                }
             }
             g.authorized(&session).await?;
-            args["version"] = json!(g.worker.next_version());
-            let mut state = g.worker.call("state", args.clone()).await?;
-            state["version"] = args["version"].take();
+            args["version"] = serial.into();
+            let mut state = match patch {
+                Some(row) => row,
+                None => g.worker.call("state", args).await?,
+            };
+            state["version"] = serial.into();
             state["desktopVersion"] = json!(VERSION);
             state["deviceId"] = json!(g.identity.id);
             state["connectionAddresses"] = json!({"primary":g.address});
@@ -556,38 +602,37 @@ async fn handle(
             {
                 return Err(err(415, "需要文件内容"));
             }
-            args["data"] = json!(STANDARD.encode(limited(body, MAX_FILE).await?));
+            let bytes = limited(body, files::MAX_FILE).await?;
             g.authorized(&session).await?;
             if let Some(access) = &g.access {
                 access.check(&session, &headers).await?
             }
-            g.worker.call("upload", args).await?
+            g.worker.upload(&session, &args["query"], bytes).await?
+        }
+        ("GET", "file") => {
+            let bytes = g.worker.download(&session, &args["query"]).await?;
+            g.authorized(&session).await?;
+            if let Some(access) = &g.access {
+                access.check(&session, &headers).await?
+            }
+            return Ok((
+                [
+                    ("content-type", "application/octet-stream"),
+                    ("cache-control", "no-store"),
+                    ("x-content-type-options", "nosniff"),
+                ],
+                bytes,
+            )
+                .into_response());
         }
         ("DELETE", "attachments") => g.worker.call("cancel", args).await?,
-        (
-            "GET",
-            "threads" | "usage" | "models" | "commands" | "project-files" | "history" | "file",
-        )
+        ("GET", "threads" | "usage" | "models" | "commands" | "project-files" | "history")
         | ("POST", "select") => g.worker.call(op, args).await?,
         _ => return Err(err(404, "接口不存在")),
     };
     g.authorized(&session).await?;
     if let Some(access) = &g.access {
         access.check(&session, &headers).await?
-    }
-    if op == "file" {
-        let bytes = STANDARD
-            .decode(result.as_str().unwrap_or_default())
-            .map_err(|_| err(500, "文件读取失败"))?;
-        return Ok((
-            [
-                ("content-type", "application/octet-stream"),
-                ("cache-control", "no-store"),
-                ("x-content-type-options", "nosniff"),
-            ],
-            bytes,
-        )
-            .into_response());
     }
     Ok(reply(result))
 }
@@ -623,6 +668,20 @@ mod tests {
             serde_json::from_str(body).unwrap_or_default(),
         )
     }
+    #[test]
+    fn receipts_protect_inflight_and_expire_completed() {
+        let (tx, rx) = watch::channel(None);
+        let mut r = Receipt {
+            digest: String::new(),
+            result: rx,
+            started: std::time::Instant::now(),
+        };
+        assert!(r.retained());
+        r.started -= Duration::from_secs(3601);
+        assert!(r.retained());
+        tx.send(Some(Ok(json!({})))).unwrap();
+        assert!(!r.retained());
+    }
     #[tokio::test]
     async fn paired_web() {
         let root = tempfile::tempdir().unwrap();
@@ -649,9 +708,11 @@ done
             root: root.path().into(),
             base: "..".into(),
             token: String::new(),
+            accounts_token: String::new(),
             origin: String::new(),
             foreground: true,
             active: Default::default(),
+            accounts: Default::default(),
             events: Default::default(),
             shutdown: Notify::new(),
         };
@@ -684,6 +745,17 @@ done
         )
         .await;
         assert_eq!(status, 200);
+        assert_eq!(
+            request(
+                port,
+                "/v1/pair",
+                &h,
+                &json!({"code":pin["code"]}).to_string()
+            )
+            .await
+            .0,
+            403
+        );
         let auth = format!(
             "{h}Authorization: Bearer {}\r\nIdempotency-Key: test-request-number-1\r\n",
             dev["token"].as_str().unwrap()
@@ -721,6 +793,17 @@ done
                 .lines()
                 .count(),
             1
+        );
+        assert_eq!(
+            request(
+                port,
+                "/v1/command",
+                &auth,
+                r#"{"threadId":"test","op":"start","text":"different"}"#
+            )
+            .await
+            .0,
+            409
         );
         g.revoke(&hash(dev["token"].as_str().unwrap().as_bytes()))
             .await

@@ -117,7 +117,7 @@ async function update(init = false, refresh = false) {
   $('state').className = g.running ? 'on' : '';
   $('live').hidden = !g.running;
   $('native').disabled = !g.running;
-  if (g.running && !g.pinAvailable && $('pin').textContent) {
+  if (g.running && !g.pinAvailable && ($('pin').textContent || $('nativeQR').childElementCount)) {
     hide();
     $('expires').textContent = '配对码已使用，请为其他设备生成新码';
   }
@@ -128,11 +128,14 @@ async function update(init = false, refresh = false) {
       qr('qr', g.webAddress);
     }
   } else hide();
-  $('desktop').textContent = g.chats.some((c) => c.ready)
+  $('desktop').textContent =
+    g.chats.some((c) => c.appServer) ? '已直连 Codex 运行时' :
+    g.chats.some((c) => c.macRun) ? 'Mac 正在实时执行手机任务' :
+    g.chats.some((c) => c.ready)
     ? '桌面会话已就绪'
-    : g.running
-      ? '尚未连接实时桌面会话'
-      : '服务已停止';
+    : g.chats.some((c) => c.windowLinked)
+      ? '正在同步桌面窗口'
+      : g.running ? '尚未连接实时桌面会话' : '服务已停止';
   const key = JSON.stringify([g.running,g.devices.map((d) => [d.id, d.recentlyOnline, Math.floor(d.lastSeen / 60000)])]);
   if (key !== stamp) {
     stamp = key;

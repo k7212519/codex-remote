@@ -17,7 +17,13 @@ fn offline() -> Failure {
 }
 impl Client {
     pub async fn connect(binary: &Path) -> Api<Self> {
-        let mut child = Command::new(binary)
+        Self::spawn(Command::new(binary)).await
+    }
+    pub async fn isolated(binary: &Path, home: &Path) -> Api<Self> {
+        Self::spawn(crate::accounts::command(binary, home)).await
+    }
+    async fn spawn(mut command: Command) -> Api<Self> {
+        let mut child = command
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -84,6 +90,9 @@ impl Client {
 #[derive(Default)]
 pub struct Reader(Mutex<Option<Client>>);
 impl Reader {
+    pub async fn reset(&self) {
+        self.0.lock().await.take();
+    }
     pub async fn read(&self, bin: &Path, method: &str, params: Value) -> Api<Value> {
         if !matches!(
             method,

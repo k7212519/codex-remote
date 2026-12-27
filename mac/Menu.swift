@@ -46,12 +46,45 @@ final class Menu: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var panel: Settings!
     var token = ""
+    private var accountsToken = ""
     var closing = false
+    var waitingForExit: NSObjectProtocol?
+    var preparingDesktop = false
     let session = URLSession(configuration:.ephemeral)
     var origin = ""
     var attempts = 0
     let data = ProcessInfo.processInfo.environment["CODEX_REMOTE_DATA_DIR"].map(URL.init(fileURLWithPath:)) ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/CodexRemote")
+    private func installMainMenu() {
+        let bar = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let menu = NSMenu(title: title)
+            bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+            return menu
+        }
+        let app = submenu("Codex Remote")
+        app.addItem(withTitle: "关于 Codex Remote", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "远程连接设置…", action: #selector(overview), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "隐藏 Codex Remote", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "退出 Codex Remote", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let edit = submenu("编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let windows = submenu("窗口")
+        windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windows.addItem(withTitle: "显示主窗口", action: #selector(show), keyEquivalent: "1").target = self
+        NSApp.mainMenu = bar
+        NSApp.windowsMenu = windows
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = connectionSymbol()
         item.button?.toolTip = "Codex Remote"
@@ -63,9 +96,11 @@ final class Menu: NSObject, NSApplicationDelegate {
             entry.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?.withSymbolConfiguration(style)
         }
         addItem("远程连接设置…", "dot.radiowaves.left.and.right", #selector(overview), key: ",")
+        addItem("账号与唤醒…", "person.2", #selector(accounts))
         addItem("访问密码…", "lock", #selector(accessSettings))
         addItem("网页 HTTPS…", "checkmark.shield", #selector(webTLS))
-        addItem("授权桌面会话同步…", "arrow.triangle.2.circlepath", #selector(authorize))
+        addItem("以协议直连启动 ChatGPT…", "bolt.horizontal.circle", #selector(directLaunch(_:)))
+        addItem("授权窗口辅助同步…", "arrow.triangle.2.circlepath", #selector(authorize))
         menu.addItem(.separator())
         addItem("退出 Codex Remote", "power", #selector(quit), key: "q")
         item.menu = menu
@@ -109,6 +144,7 @@ final class Menu: NSObject, NSApplicationDelegate {
            URL(string:url) != nil {
             origin=url
             self.token=token
+            self.accountsToken=e["accountsToken"] as? String ?? ""
             panel.refresh()
             Timer.scheduledTimer(withTimeInterval:2,repeats:true){ [weak self] _ in
                 guard let self,self.window.isVisible else{return}
@@ -122,9 +158,9 @@ final class Menu: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline:.now()+0.12){self.connect()}
     }
     func call(_ route:String,_ body:Object? = nil,_ completion:@escaping (Object)->Void) {
-        guard !token.isEmpty,let url=URL(string:origin+"/api/"+route) else{return}
+        guard !token.isEmpty,let url=URL(string:origin+"/api/"+route) else{completion(["error":"正在连接本机服务"]);return}
         var req=URLRequest(url:url)
-        req.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
+        req.setValue("Bearer "+(route=="accounts" ? accountsToken : token),forHTTPHeaderField:"Authorization")
         if let body {
             req.httpMethod="POST"
             req.httpBody=try? JSONSerialization.data(withJSONObject:body)
@@ -142,9 +178,14 @@ final class Menu: NSObject, NSApplicationDelegate {
         alert.runModal()
         quit()
     }
-    @objc func show(){window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)}
+    @objc func show(){
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps:true)
+    }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
     @objc func overview(){show();panel.go(0)}
+    @objc func accounts(){show();panel.go(5)}
     @objc func webTLS(){show();panel.go(4)}
     @objc func accessSettings(){show();panel.go(3)}
     @objc func authorize(){
@@ -175,7 +216,7 @@ final class Menu: NSObject, NSApplicationDelegate {
         }
         let app=NSApplication.shared
         let delegate=Menu()
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)
         app.delegate=delegate
         withExtendedLifetime(delegate){app.run()}
     }

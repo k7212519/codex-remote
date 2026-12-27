@@ -17,7 +17,13 @@ export function parsePair(raw) {
 }
 export function actions(thread, online) {
   if (online && thread?.macSubmit && !thread.metadataOnly && !thread.ready) {
-    return { send: thread.recordedActivity || thread.windowBlocked ? null : 'start', model: true, attachments: true };
+    if (thread.windowLinked && thread.windowBusy) {
+      const verified = !!thread.windowTurnId && !thread.openingDesktop;
+      return { send: verified && thread.windowDraft === false ? 'window-follow-up' : null,
+        queue: verified && thread.protocolQueue === true, interrupt: verified,
+        model: false, attachments: false };
+    }
+    return { send: thread.recordedActivity || thread.windowBlocked ? null : 'start', model: !thread.windowLinked, attachments: true };
   }
   const cap =
     online && thread?.ready && thread.connectionMode !== 'offline' && !thread.metadataOnly
@@ -138,6 +144,25 @@ export async function loadScript(src) {
 // A delta is only applicable to the exact previous live window. Never fill
 // gaps from IndexedDB, which may belong to a much older runtime.
 export function mergeWindow(state, previous) {
+  if (state.sync === 'stream') {
+    const patch = state.threads?.[0], prior = previous?.threads?.[0];
+    if (!prior?.ready || !prior.streaming || prior.connectionMode !== 'appServer' ||
+        previous.version !== state.baseVersion || previous.deviceId !== state.deviceId ||
+        !prior.activeTurnId || patch?.id !== prior.id || patch.activeTurnId !== prior.activeTurnId ||
+        typeof patch.streamReply !== 'string') return null;
+    return { ...state, threads: [{ ...prior, streamReply: patch.streamReply }] };
+  }
+  if (state.sync === 'window') {
+    const patch = state.threads?.[0];
+    const prior = previous?.threads?.[0];
+    if (previous?.version !== state.baseVersion || previous?.deviceId !== state.deviceId ||
+        !prior?.windowLinked || !prior.windowBusy || prior.ready || prior.id !== patch?.id ||
+        !patch.windowLinked || !patch.windowBusy || patch.connectionMode !== 'window') return null;
+    return { ...state, threads: [{ ...prior, windowReply: patch.windowReply,
+      windowMinimized: patch.windowMinimized === true,
+      windowBlocked: true, windowDraft: patch.windowDraft, recordedActivity: patch.recordedActivity,
+      connectionNotice: patch.connectionNotice }] };
+  }
   if (state.sync !== 'delta') return state;
   if (!previous || previous.version !== state.baseVersion) return null;
   const threads = [];

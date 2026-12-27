@@ -201,19 +201,7 @@ fn main() -> Result<()> {
     if !plugin {
         fs::create_dir_all(contents.join("MacOS"))?;
     }
-    for file in [
-        "app.js",
-        "aurora.svg",
-        "capture.js",
-        "core.js",
-        "devices.svg",
-        "index.html",
-        "notifications.js",
-        "preview.js",
-        "style.css",
-        "voice.js",
-        "word.js",
-    ] {
+    for file in include!("../web_files.in") {
         let p = format!("web/{file}");
         copy(&p, root.join(&p))?
     }
@@ -271,12 +259,16 @@ fn main() -> Result<()> {
         .args([
             "-parse-as-library",
             "mac/Menu.swift",
+            "mac/DirectLaunch.swift",
             "mac/Settings.swift",
             "mac/target/release/libcodex_remote.a",
+            "-framework",
+            "Security",
             "-o",
         ])
         .arg(&bin))?;
     run(Command::new("strip").arg("-x").arg(&bin))?;
+    copy("mac/AppIcon.icns", contents.join("Resources/AppIcon.icns"))?;
     fs::write(
         contents.join("Info.plist"),
         include_str!("../../Info.plist").replace("$VERSION", env!("CARGO_PKG_VERSION")),
@@ -300,7 +292,72 @@ fn main() -> Result<()> {
         .args(["-c", "-k", "--norsrc", "--keepParent"])
         .arg(&app)
         .arg(out.join("Codex Remote.app.zip")))?;
+    disk_image(&app, &out)?;
     println!("{}", app.display());
+    Ok(())
+}
+
+fn disk_image(app: &Path, out: &Path) -> Result<()> {
+    let stage = tempfile::tempdir_in(out)?;
+    let root = stage.path();
+    run(Command::new("/usr/bin/ditto")
+        .arg(app)
+        .arg(root.join("Codex Remote.app")))?;
+    std::os::unix::fs::symlink("/Applications", root.join("Applications"))?;
+    // Finder icon view with the app on the left and Applications on the right.
+    copy("mac/InstallerLayout.dsstore", root.join(".DS_Store"))?;
+    copy("mac/AppIcon.icns", root.join(".VolumeIcon.icns"))?;
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let dmg = out.join(format!(
+        "Codex-Remote-{}-{arch}.dmg",
+        env!("CARGO_PKG_VERSION")
+    ));
+    let writable = out.join("installer-rw.dmg");
+    run(Command::new("/usr/bin/hdiutil")
+        .args([
+            "create",
+            "-quiet",
+            "-volname",
+            "Codex Remote",
+            "-fs",
+            "HFS+",
+            "-format",
+            "UDRW",
+            "-srcfolder",
+        ])
+        .arg(root)
+        .arg(&writable))?;
+    // hdiutil does not inherit the source directory's custom volume icon flag.
+    let mount = out.join("installer-mount");
+    run(Command::new("/usr/bin/hdiutil")
+        .args([
+            "attach",
+            "-quiet",
+            "-nobrowse",
+            "-noautoopen",
+            "-mountpoint",
+        ])
+        .arg(&mount)
+        .arg(&writable))?;
+    let icon = run(Command::new("/usr/bin/SetFile")
+        .args(["-a", "C"])
+        .arg(&mount));
+    run(Command::new("/usr/bin/hdiutil")
+        .args(["detach", "-quiet"])
+        .arg(&mount))?;
+    icon?;
+    run(Command::new("/usr/bin/hdiutil")
+        .args(["convert", "-quiet", "-format", "UDZO", "-o"])
+        .arg(&dmg)
+        .arg(&writable))?;
+    fs::remove_file(writable)?;
+    run(Command::new("/usr/bin/hdiutil")
+        .args(["verify", "-quiet"])
+        .arg(&dmg))?;
+    eprintln!("DMG: {}", dmg.display());
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+mod control;
 use crate::*;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use tokio::{
@@ -19,36 +20,65 @@ fn private(p: &Path, socket: bool) -> bool {
 fn failure() -> Failure {
     err(503, "桌面通信未确认，请刷新核对，勿重复发送")
 }
+enum Transport {
+    Tools(UnixStream),
+    Control(Box<control::Control>),
+}
 pub struct Live {
-    stream: UnixStream,
+    transport: Transport,
     pub can_send: bool,
     pub model: bool,
     pub snapshot: Value,
 }
 impl Live {
+    pub fn control(&self) -> bool {
+        matches!(self.transport, Transport::Control(_))
+    }
+    pub async fn subscribe(&mut self, id: &str, turn: &str) -> Api<Value> {
+        let Transport::Control(client) = &mut self.transport else {
+            return Err(failure());
+        };
+        timeout(Duration::from_secs(3), client.subscribe(id, turn))
+            .await
+            .map_err(|_| failure())?
+    }
+    pub async fn event(&mut self) -> Api<Value> {
+        let Transport::Control(client) = &mut self.transport else {
+            return Err(failure());
+        };
+        client.event().await
+    }
+    pub async fn operate_control(&mut self, id: &str, input: &Value, parts: Value) -> Api<Value> {
+        let Transport::Control(client) = &mut self.transport else {
+            return Err(failure());
+        };
+        timeout(Duration::from_secs(25), client.operate(id, input, parts))
+            .await
+            .map_err(|_| failure())?
+    }
     async fn rpc(&mut self, method: &str, params: Value) -> Api<Value> {
+        let Transport::Tools(stream) = &mut self.transport else {
+            return Err(failure());
+        };
         let id = Uuid::new_v4();
         let bytes = json!({"jsonrpc":"2.0","id":id.to_string(),"method":method,"params":params})
             .to_string();
         timeout(Duration::from_secs(25), async {
-            self.stream
+            stream
                 .write_u32_le(bytes.len() as u32)
                 .await
                 .map_err(|_| failure())?;
-            self.stream
+            stream
                 .write_all(bytes.as_bytes())
                 .await
                 .map_err(|_| failure())?;
             loop {
-                let n = self.stream.read_u32_le().await.map_err(|_| failure())?;
+                let n = stream.read_u32_le().await.map_err(|_| failure())?;
                 if n > 32 * 1024 * 1024 {
                     return Err(failure());
                 }
                 let mut buf = vec![0; n as usize];
-                self.stream
-                    .read_exact(&mut buf)
-                    .await
-                    .map_err(|_| failure())?;
+                stream.read_exact(&mut buf).await.map_err(|_| failure())?;
                 let mut reply: Value = serde_json::from_slice(&buf).map_err(|_| failure())?;
                 if reply["id"] == id.to_string() {
                     return reply.get_mut("result").map(Value::take).ok_or_else(failure);
@@ -76,11 +106,23 @@ impl Live {
             .join("\n");
         serde_json::from_str(&s).map_err(|_| failure())
     }
+    pub async fn shared(id: &str) -> bool {
+        control::Control::discover(id).await.is_some()
+    }
     pub async fn discover(id: &str) -> Option<Self> {
         #[cfg(test)]
         if id == "test" || id == "chat" {
             return None;
         }
+        if let Some(live) = control::Control::discover(id).await {
+            return Some(live);
+        }
+        timeout(Duration::from_secs(2), Self::tools(id))
+            .await
+            .ok()
+            .flatten()
+    }
+    async fn tools(id: &str) -> Option<Self> {
         let mut paths = vec![];
         for dir in fs::read_dir("/tmp").ok()?.flatten() {
             if !dir
@@ -94,7 +136,9 @@ impl Live {
             for entry in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "sock") && private(&path, true) {
-                    paths.push((entry.metadata().ok()?.mtime(), path))
+                    if let Ok(meta) = entry.metadata() {
+                        paths.push((meta.mtime(), path))
+                    }
                 }
             }
         }
@@ -104,7 +148,7 @@ impl Live {
                 continue;
             };
             let mut live = Self {
-                stream,
+                transport: Transport::Tools(stream),
                 can_send: false,
                 model: false,
                 snapshot: Value::Null,
@@ -115,7 +159,9 @@ impl Live {
             else {
                 continue;
             };
-            let tools = tools["tools"].as_array()?;
+            let Some(tools) = tools["tools"].as_array() else {
+                continue;
+            };
             let find = |name: &str| {
                 tools
                     .iter()

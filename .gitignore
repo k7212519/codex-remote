@@ -13,7 +13,9 @@ secrets/
 *.log
 
 target/
+/dist/
 build/
 *.app/
+*.dmg
 *.zip
 *.dSYM/

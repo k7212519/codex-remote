@@ -2,17 +2,23 @@
 
 **0.1.0** · macOS 14+ · k7212519 · [MIT](LICENSE)
 
-Codex Remote 是一个 macOS 菜单栏应用。用手机浏览器配对后，可以查看授权的 Codex 会话、跟进任务进度、发送消息和上传文件。实时操作取决于桌面应用的连接状态及系统权限。能读取历史记录不代表已经连接实时会话。
+Codex Remote 是一个 macOS 原生应用。用手机浏览器配对后，可以查看授权的 Codex 会话、跟进任务进度、发送消息和上传文件。实时操作取决于桌面应用的连接状态及系统权限。能读取历史记录不代表已经连接实时会话。
 
 ## 开始使用
+
+打开与 Mac 芯片架构对应的 DMG，将 `Codex Remote.app` 拖入「应用程序」，拷贝完成后推出安装盘。
 
 1. 在 Mac 上打开带有 Codex 的 ChatGPT 或 Codex 桌面应用，再打开 `Codex Remote.app`。
 2. 从菜单栏进入「远程连接设置」，选择网卡和允许访问的聊天，在可信网络中启用局域网访问。
 3. 手机扫描窗口中的网页二维码，输入 Mac 上的一次性八位配对码。默认网页使用 HTTP，聊天和授权信息会以明文传输。需要加密时请先配置网页 HTTPS。
 
-拖动窗口顶部可移动窗口，拖动边缘或边角可调整大小。最小窗口为 690 × 490 点。关闭设置窗口后服务继续运行，从菜单栏退出应用可关闭服务。
+手机选择与电脑相同的聊天。显示「桌面窗口同步 · 执行中」时，保持 Mac 唤醒并让聊天窗口显示最近一轮，手机即可跟随任务进度。此模式需要 macOS 辅助功能权限。可将该窗口最小化，手机显示「最小化同步 · 执行中」后会跟随已记录的进度。建议用「排队」通过协议提交下一条文字。详见[最小化后继续使用](docs/macOS电脑端使用指南.md#最小化后继续使用)。只有直接连到持有会话的运行时才显示「Codex 协议直连」。
 
-详细设置见 [macOS 使用指南](docs/macOS电脑端使用指南.md)。
+拖动窗口顶部可移动窗口，拖动边缘或边角可调整大小。最小窗口为 690 × 490 点。关闭设置窗口后服务继续运行。点击 Dock 图标或菜单栏中的连接图标可重新打开设置。按 ⌘Q 退出应用并关闭服务。
+
+在 Mac 菜单栏选择「账号与唤醒」，可保存当前 ChatGPT 登录、提前登录多个账号并切换 Codex 默认账号。保存的账号凭据由 macOS 钥匙串管理。每个账号可单独设置每天、每周或间隔唤醒，无需启用局域网。唤醒默认关闭，执行时会向模型发送请求，可能消耗额度。切换后请核对已打开的桌面会话使用的账号。
+
+详细设置见 [macOS 使用指南](docs/macOS电脑端使用指南.md)。开发和维护可参考 [架构、性能与文件清理](docs/架构与优化.md) 和 [账号与唤醒实现](docs/Codex账号与唤醒实现.md)。
 
 ## 从源码构建
 
@@ -22,7 +28,7 @@ Codex Remote 是一个 macOS 菜单栏应用。用手机浏览器配对后，可
 CODEX_REMOTE_SIGN_IDENTITY=- cargo run --manifest-path mac/Cargo.toml --locked --bin package
 ```
 
-构建命令打印应用路径，ZIP 位于同一目录。长期使用时可以先运行 `bash scripts/setup-mac-signing.sh` 创建固定的本机签名身份，之后省略 `CODEX_REMOTE_SIGN_IDENTITY=-`。本机签名不包含 Apple 公证。
+构建命令打印应用和 DMG 的路径，ZIP 位于同一目录。长期使用时可以先运行 `bash scripts/setup-mac-signing.sh` 创建固定的本机签名身份，之后省略 `CODEX_REMOTE_SIGN_IDENTITY=-`。本机签名不包含 Apple 公证。
 
 - Rust 负责管理服务、网关和桌面协议，Swift/AppKit 提供原生界面和系统交互。桌面应用无需 Node.js 或 WebView。
 - 手机网页在浏览器中运行。构建器根据 [浏览器资源清单](mac/browser-assets.json) 下载并校验静态依赖，首次构建需要网络连接。
@@ -35,7 +41,11 @@ cargo test --manifest-path mac/Cargo.toml --locked
 CODEX_REMOTE_SIGN_IDENTITY=- sh scripts/verify-mac-native.sh
 ```
 
-第二条命令会在隔离目录编译、测试设置窗口、打包和解压应用，检查签名及运行依赖。已安装桌面应用时，可用 `cargo test --manifest-path mac/Cargo.toml --locked --lib desktop_read -- --ignored` 验证历史读取。
+第二条命令会在隔离目录编译、测试设置窗口、打包和解压应用，挂载 DMG，检查图标、安装快捷方式、签名及运行依赖。已安装桌面应用时，可用 `cargo test --manifest-path mac/Cargo.toml --locked --lib desktop_read -- --ignored` 验证历史读取。用 `cargo test --manifest-path mac/Cargo.toml --locked --lib desktop_control -- --ignored` 在隔离环境验证桌面协议直连。该测试创建临时内存会话，无需向模型发送消息。
+
+有 Node.js 22.7+ 时，可额外运行 `node --test scripts/test-web.mjs` 检查手机端的配对、权限和增量同步。
+
+本轮验证结果和已知限制见[直连与钥匙串验收](docs/直连与钥匙串验收.md)。
 
 ## 数据与更新
 

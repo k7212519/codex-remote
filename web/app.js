@@ -268,7 +268,7 @@ async function openComputer(p) {
     epoch: 0,
     online: false,
     usage: {},
-    cached: new Set(),
+    cached: new Map(),
   });
   render(s);
 
@@ -291,10 +291,16 @@ function revoked(s, error) {
   $('pairError').textContent = '电脑已撤销授权，请重新配对';
   return true;
 }
+let railState;
 function renderRail(s) {
   const filter = $('search').value.trim().toLowerCase();
-  const list = $('threads');
-  list.replaceChildren();
+  const key = JSON.stringify([
+    s.id, s.online, filter,
+    Array.from(s.meta, ([id, t]) => [id, waiting(t), isWorking(t)]),
+  ]);
+  const rail = $('threads');
+  if (railState?.rows === s.rows && railState.key === key) return;
+  const list = document.createDocumentFragment();
   let group;
   for (const row of s.rows) {
     if (!(row.name + ' ' + (row.groupName || '')).toLowerCase().includes(filter)) continue;
@@ -310,6 +316,8 @@ function renderRail(s) {
   }
   if (!list.children.length)
     list.append(el('p', filter ? '没有匹配的聊天' : s.online ? '暂无已授权聊天' : '等待连接电脑'));
+  rail.replaceChildren(list);
+  railState = { rows: s.rows, key };
 }
 function switchDraft(s, id) {
   if (s.id === id) return;
@@ -381,13 +389,12 @@ async function background(s, epoch) {
   try {
     for (const row of s.rows) {
       if (current !== s || epoch !== s.epoch || !s.online) return;
-      const key = JSON.stringify([row.id, row.updatedAt]);
-      if (s.cached.has(key) || s.id === row.id) continue;
+      if (s.id === row.id || (s.cached.has(row.id) && s.cached.get(row.id) === row.updatedAt)) continue;
       try {
         const { thread } = await s.api('history?' + new URLSearchParams({ threadId: row.id }));
         if (s === current && s.epoch === epoch && row.id !== s.id) {
           save(s, 'chat/' + row.id, historyOnly(thread));
-          s.cached.add(key);
+          s.cached.set(row.id, row.updatedAt);
         }
       } catch (e) {
         if (revoked(s, e)) return;
@@ -401,9 +408,17 @@ async function background(s, epoch) {
 async function catalog(s, alive) {
   const result = await s.api('threads');
   if (!alive()) return;
-  s.rows = result.threads;
   s.create = result.canCreateThreads;
-  save(s, 'catalog', s.rows);
+  const key = JSON.stringify(result.threads);
+  if (s.catalogKey !== key) {
+    s.catalogKey = key;
+    s.rows = result.threads;
+    if (s.cached.size) {
+      const ids = new Set(s.rows.map((r) => r.id));
+      for (const id of s.cached.keys()) if (!ids.has(id)) s.cached.delete(id);
+    }
+    save(s, 'catalog', s.rows);
+  }
   renderRail(s);
 }
 async function synchronize(s, openDesktopId) {
@@ -442,7 +457,7 @@ async function synchronize(s, openDesktopId) {
     let previous,
       refresh = 0;
     while (alive()) {
-      const payload = await s.api('state?delta=1' + (previous ? '&after=' + previous.version : ''), {
+      const payload = await s.api('state?delta=1&window=1&stream=1' + (previous ? '&after=' + previous.version : ''), {
         abort: AbortSignal.any([poll.signal, s.abort.signal]),
       });
       if (!alive()) return;
@@ -651,9 +666,9 @@ function transcript(s) {
   const key = JSON.stringify([s.id, s.online, running,
     running && t.activeTurnId, progress?.summary, running && waiting(t)]);
   function updateReply() {
-    const reply = t?.windowReply;
+    const reply = t?.streamReply || t?.turnProgress || t?.windowReply;
     const existing = log.querySelector('.window-reply');
-    if (!reply || turns.at(-1)?.timeline?.some(r => r.type === 'message' && r.text === reply)) {
+    if (!reply || turns.at(-1)?.timeline?.some(r => r.type === 'message' && r.text === reply && (!t.windowBusy || r.phase !== 'commentary'))) {
       existing?.remove();
       return;
     }
@@ -830,7 +845,7 @@ function questionPanel(s, request, enabled) {
   }
   panel.ontoggle = () => {
     if (!panel.open)
-      for (const { q, input } of inputs)
+      for (const { q, input, choices } of inputs)
         if (q.isSecret) {
           input.value = '';
           choices.value = '';
@@ -864,6 +879,7 @@ function controls(s) {
   const key = JSON.stringify([
     s.id,
     s.online,
+    t?.ready,
     t?.questions,
     t?.approvals,
     t?.attentionRequests,
@@ -878,18 +894,19 @@ function controls(s) {
   );
   s.controlKey = key;
   box.replaceChildren();
-  if (!s.online || !t?.ready) return;
+  if (!s.online || !t) return;
   if (t.queuedMessages?.length) {
     const q = el('details', null, 'panel');
     q.append(el('summary', '排队消息 · ' + t.queuedMessages.length));
     for (const [i, row] of t.queuedMessages.entries()) {
-      const p = el('p', i + 1 + '. ' + row.text);
+      const p = el('p', i + 1 + '. ' + (row.text ?? row.prompt ?? ''));
       if (row.removable && cap.queue)
         p.append(btn('移出', () => act(s, 'queue-remove', { messageId: row.id })));
       q.append(p);
     }
     box.append(q);
   }
+  if (!t.ready) return;
   for (const a of t.attentionRequests || []) box.append(el('p', a.title + ' · 请在电脑上处理'));
   for (const a of t.approvals || []) {
     const panel = el('div', null, 'panel');
@@ -945,15 +962,16 @@ function buttons(s) {
   $('send').disabled =
     locked ||
     !cap.send ||
+    (cap.send === 'window-follow-up' && (!!d?.skill || !!d?.next)) ||
     empty ||
     (cap.send === 'start' && !!d?.next && !cap.model) ||
     (!!d?.files.length && !cap.attachments);
-  $('send').title = !cap.send ? '桌面尚未开放发送' : '';
-  $('send').textContent = cap.send === 'steer' ? '插话' : '发送';
+  $('send').title = !cap.send ? '桌面尚未开放发送' : d?.next && !cap.model ? '请移除自选模型，跟随电脑设置' : '';
+  $('send').textContent = cap.send === 'steer' ? '插话' : cap.send === 'window-follow-up' ? '跟进' : '发送';
   $('stop').hidden = !cap.interrupt;
   $('stop').disabled = !!s.busy;
-  $('queue').hidden = !cap.queue || !t.activeTurnId;
-  $('queue').disabled = locked || empty || !!d?.skill || (!!d?.files.length && !cap.queueAttachments);
+  $('queue').hidden = !cap.queue || !(t.activeTurnId || t.windowTurnId);
+  $('queue').disabled = locked || empty || !!d?.skill || (t?.windowLinked && !!d?.next) || (!!d?.files.length && !cap.queueAttachments);
   $('attach').disabled = !!s.busy || !s.id;
   $('models').disabled = !!s.busy || !s.id;
   $('models').textContent = [d?.next?.model || t?.model || '模型', d?.next?.effort || t?.reasoningEffort]
@@ -979,7 +997,7 @@ function buttons(s) {
     $('extras').append(b);
   };
   if (d.next)
-    chip('下一轮自选模型', () => {
+    chip(t?.windowLinked ? '移除自选模型以跟随电脑' : '下一轮自选模型', () => {
       delete d.next;
       render(s);
     });
@@ -994,20 +1012,21 @@ function render(s) {
   $('status').textContent = !s.online
     ? (s.error || '连接中') + (t ? ' · 缓存只读' : '')
     : t?.openingDesktop ? '正在切换 Mac 会话…'
-    : t?.windowLinked ? '桌面窗口已连接 · '+(t.recordedActivity?'执行中':t.windowBlocked?'有草稿':'就绪')
+    : t?.windowPending ? '任务结束 · 等待窗口更新'
+    : t?.windowLinked ? (t.windowMinimized ? '最小化同步 · ' : '桌面窗口同步 · ')+(t.windowBusy || t.recordedActivity ? '执行中' : t.windowBlocked ? '有草稿' : '就绪')
     : t?.macSubmit
       ? t.recordedActivity
         ? 'Mac · 最近任务进行中'
         : 'Mac · 可提交新任务'
       : t?.connectionMode === 'macRun'
-        ? 'Mac · 任务进行中'
+        ? 'Mac · 实时执行中'
         : !live
           ? t?.historyReady
             ? t.recordedActivity
               ? '仅查看历史 · 最近任务进行中'
               : '仅查看历史'
             : '等待桌面连接'
-          : (t.connectionMode === 'native' ? '桌面定时刷新' : '桌面已连接') +
+          : (t.connectionMode === 'appServer' ? 'Codex 协议直连' : '桌面已连接') +
             ' · ' +
             (waiting(t)
               ? '等待输入'
@@ -1019,6 +1038,12 @@ function render(s) {
   $('hint').textContent = !s.online
     ? '未连接电脑，无法发送'
     : t?.openingDesktop ? '正在核对电脑窗口，请稍候'
+    : live && t.streaming ? '实时接收回复 · 插话将发送给当前任务'
+    : t?.windowMinimized && t.windowBusy && t.protocolQueue ? (t.windowDraft ? '电脑有草稿，可使用协议排队' : '同步已记录的进度，建议使用协议排队')
+    : t?.windowBusy && t.protocolQueue && t.windowDraft ? '电脑有草稿，仍可通过协议排队'
+    : t?.windowBusy && t.protocolQueue ? '排队通过 Codex 协议提交，跟进使用电脑窗口'
+    : t?.windowBusy && t.windowDraft ? '电脑有草稿，已暂停手机发送'
+    : t?.windowBusy && actions(t, s.online).send === 'window-follow-up' ? '跟进仅支持文字，使用电脑上的插话或排队'
     : t?.windowPermission ? '在 Mac 菜单栏授权桌面会话同步，即可发送到已打开的聊天'
     : !live && !t?.macSubmit && t?.historyReady
       ? '桌面实时连接未就绪，可编辑草稿，暂不能发送'
@@ -1133,15 +1158,27 @@ function send(queue = false) {
   if ((queue ? $('queue') : $('send')).disabled) return;
   if (!queue && /^\/[a-z]+$/i.test(draft.value.trim()) && !d.skill)
     return commands(draft.value.trim().slice(1));
-  const op = queue ? 'queue' : cap.send,
+  const op = queue ? (s.thread.windowLinked ? 'window-queue' : 'queue') : cap.send,
     fields = { text: draft.value };
-  if (op === 'steer' && s.thread.connectionMode === 'macRun') fields.turnId = s.thread.activeTurnId;
+  if (op === 'window-queue') {
+    if (!confirm('将这条文字加入电脑的 Codex 队列？当前任务结束后可自动执行。')) return;
+    fields.turnId = s.thread.windowTurnId;
+    fields.desktopWindow = true;
+  }
+  if (op === 'window-follow-up') {
+    if (!confirm('跟进电脑上的当前任务？优先使用插话，其次排队。如果电脑没有对应按钮，文字会留在电脑草稿中。')) return;
+    fields.turnId = s.thread.windowTurnId;
+    fields.desktopWindow = true;
+  }
+  if (op === 'steer' && ['macRun', 'appServer'].includes(s.thread.connectionMode)) fields.turnId = s.thread.activeTurnId;
   if (d.skill) fields.skillId = d.skill.id;
-  if(op==='start' && s.thread.windowLinked)fields.desktopWindow=true;
+  if (op === 'start' && s.thread.windowLinked) fields.desktopWindow = true;
+  if (s.thread.connectionMode === 'appServer') fields.requireAppServer = true;
   if (op === 'start' && d.next) Object.assign(fields, d.next);
   const threadId = s.id;
   mutate(s, async () => {
     const ids = [];
+    let receipt;
     try {
       for (const file of d.files) {
         const upload = await s.api('attachments?' + new URLSearchParams({ threadId, name: file.name }), {
@@ -1151,7 +1188,7 @@ function send(queue = false) {
       }
       if (ids.length) fields.attachmentIds = ids;
       if (current !== s || s.id !== threadId || !s.online) throw Error('会话已变化，已取消发送');
-      await command(s, op, fields);
+      receipt = await command(s, op, fields);
     } catch (e) {
       for (const id of ids)
         s.api('attachments?' + new URLSearchParams({ threadId, id }), { method: 'DELETE' }).catch(() => {});
@@ -1163,13 +1200,24 @@ function send(queue = false) {
     if (op === 'start') delete d.next;
     draft.value = d.text = '';
     resize();
-    toast(queue ? '已排队' : '已发送', 1300);
+    if (receipt?.via === 'protocolQueue') toast('已加入 Codex 队列', 1800);
+    else if (receipt?.delivery === 'draft') toast('文字已放入电脑草稿，尚未发送');
+    else if (receipt?.delivery === 'steered') toast('已向当前任务插话', 1600);
+    else toast(queue || receipt?.delivery === 'queued' ? '已排队' : '已发送', 1300);
   });
 }
 $('send').onclick = () => send();
 $('queue').onclick = () => send(true);
 $('stop').onclick = () => {
-  if (confirm('停止当前任务？')) act(current, 'interrupt', { turnId: current.thread.activeTurnId });
+  const s = current, t = s.thread;
+  if (!actions(t, s.online).interrupt || s.busy) return;
+  if (t.windowLinked) {
+    if (confirm('停止电脑上「' + t.name + '」正在执行的任务？'))
+      act(s, 'window-interrupt', { turnId: t.windowTurnId, desktopWindow: true, confirmed: true });
+  } else if (t.connectionMode === 'appServer') {
+    if (confirm('通过 Codex 协议停止「' + t.name + '」的当前任务？'))
+      act(s, 'interrupt', { turnId: t.activeTurnId, requireAppServer: true, confirmed: true });
+  } else if (confirm('停止当前任务？')) act(s, 'interrupt', { turnId: t.activeTurnId });
 };
 draft.oninput = (e) => {
   resize();
@@ -1329,7 +1377,7 @@ $('models').onclick = async () => {
       buttons(s);
     }
     if(result.modelSelectionMode==='window'){
-      out.replaceChildren(el('p','桌面窗口 · '+(result.label||result.current.model)),el('p','此聊天直接使用电脑输入框的模型和思考强度。请在电脑端更改。'),btn('跟随电脑设置',()=>{delete s.draft.next;modal.close();render(s)},'primary'));
+      out.replaceChildren(el('p','桌面窗口 · '+(result.label||result.current.model||'跟随电脑')),el('p','此聊天直接使用电脑输入框的模型和思考强度。请在电脑端更改。'),btn('跟随电脑设置',()=>{delete s.draft.next;modal.close();render(s)},'primary'));
       return;
     }
     if (!result.models.length) throw Error('电脑没有返回可选模型');
@@ -1488,7 +1536,7 @@ async function commands(action) {
         },
         queue: () => {
           const q = $('controls').querySelector('details');
-          if (s.thread.queuedMessages.length && q) q.open = true;
+          if (s.thread?.queuedMessages?.length && q) q.open = true;
           else toast('没有排队消息');
         },
         compact: () => {
@@ -1504,8 +1552,8 @@ async function commands(action) {
     for (const cmd of data.commands) {
       if (
         (cmd.action === 'new' && !s.create) ||
-        (cmd.action === 'skills' && !s.thread?.capabilities?.skills) ||
-        (cmd.action === 'compact' && s.thread.activeTurnId)
+        (cmd.action === 'skills' && !data.skills?.length) ||
+        (cmd.action === 'compact' && s.thread?.activeTurnId)
       )
         continue;
       if (action === cmd.name) return run(cmd.action);

@@ -1,31 +1,60 @@
 // One in-process adapter per running gateway. No credentials or configuration
 // leave the manager. Read-only RPC and turn ownership use separate transports.
+mod catalog;
+mod delta;
+mod stream;
+mod window;
 use crate::*;
 use std::collections::HashSet;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 type Control = (Value, oneshot::Sender<Api<Value>>);
 struct Job {
+    preview: Arc<std::sync::Mutex<stream::Preview>>,
     turn: String,
     tx: mpsc::Sender<Control>,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    #[default]
+    History,
+    Window,
+    Tools,
+    AppServer,
+    Owned,
+}
+impl Route {
+    fn live(self) -> bool {
+        matches!(self, Self::Tools | Self::AppServer)
+    }
+    fn from_state(v: &Value) -> Self {
+        match string(&v["connectionMode"]) {
+            "appServer" => Self::AppServer,
+            "native" => Self::Tools,
+            "macRun" => Self::Owned,
+            _ if v["windowLinked"] == true => Self::Window,
+            _ => Self::History,
+        }
+    }
 }
 #[derive(Default)]
 struct Session {
     selected: String,
-    window: bool,
-    live: bool,
+    route: Route,
+    checked: Option<std::time::Instant>,
     revision: u64,
-    baseline: Option<(u64, HashMap<String, String>)>,
+    baseline: Option<delta::Baseline>,
+    window: Option<window::Link>,
+    feed: Option<stream::Feed>,
 }
 pub struct Worker {
     bin: PathBuf,
     config: Value,
-    reader: rpc::Reader,
-    rows: Mutex<(i64, Vec<Value>)>,
+    pub(crate) reader: rpc::Reader,
+    rows: Mutex<Option<Arc<catalog::Catalog>>>,
     sessions: Mutex<HashMap<String, Session>>,
-    uploads: Mutex<files::Uploads>,
+    uploads: Arc<Mutex<files::Uploads>>,
     jobs: Mutex<HashMap<String, Job>>,
-    active: std::sync::Mutex<HashMap<String, bool>>,
     pub version: watch::Receiver<u64>,
     change: watch::Sender<u64>,
     closed: std::sync::atomic::AtomicBool,
@@ -57,7 +86,6 @@ impl Worker {
             sessions: Default::default(),
             uploads: Default::default(),
             jobs: Default::default(),
-            active: Default::default(),
             version,
             change,
             closed: Default::default(),
@@ -75,7 +103,7 @@ impl Worker {
             && (self.config["allowSelectedChats"] == true
                 || items(&self.config["threads"]).iter().any(|v| v["id"] == id))
     }
-    async fn selected(&self, s: &str, id: &str) -> Api<(bool, bool)> {
+    async fn selected(&self, s: &str, id: &str) -> Api<Route> {
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(stale());
         }
@@ -84,73 +112,11 @@ impl Worker {
             .await
             .get(s)
             .filter(|v| v.selected == id)
-            .map(|v| (v.window, v.live))
+            .map(|v| v.route)
             .ok_or_else(stale)
     }
-    async fn catalog(&self) -> Api<Vec<Value>> {
-        let mut cache = self.rows.lock().await;
-        if cache.0 > now() {
-            return Ok(cache.1.clone());
-        }
-        let raw = self
-            .reader
-            .pages(
-                &self.bin,
-                "thread/list",
-                json!({"limit":100,"sortKey":"updated_at","sourceKinds":[],"modelProviders":[]}),
-            )
-            .await?;
-        let projects = self
-            .reader
-            .pages(
-                &self.bin,
-                "project/list",
-                json!({"limit":100,"sortKey":"position"}),
-            )
-            .await
-            .unwrap_or_default();
-        let mut rows = vec![];
-        let mut seen = HashSet::new();
-        for t in raw {
-            let id = string(&t["id"]);
-            if !self.allowed(id)
-                || t["archived"] == true
-                || t["ephemeral"] == true
-                || !seen.insert(id.to_owned())
-            {
-                continue;
-            }
-            let project = projects.iter().find(|p| {
-                (!p["id"].is_null() && t["projectId"] == p["id"])
-                    || items(&p["roots"]).iter().any(|r| r["path"] == t["cwd"])
-            });
-            let (group, name) = if t["section"]["id"] == "01984de2-8f74-7c91-a3b2-5c5e937cf318" {
-                ("pinned".into(), "置顶")
-            } else if let Some(p) = project {
-                (format!("project:{}", string(&p["id"])), string(&p["name"]))
-            } else {
-                ("chats".into(), "其他会话")
-            };
-            let title = t["name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| {
-                    t["preview"]
-                        .as_str()
-                        .unwrap_or("未命名聊天")
-                        .chars()
-                        .take(70)
-                        .collect()
-                });
-            rows.push(json!({"id":id,"name":title,"updatedAt":t["updatedAt"],"groupId":group,"groupName":name,"pinned":group=="pinned"}));
-        }
-        rows.sort_by_key(|v| v["pinned"] != true);
-        *cache = (now() + 10000, rows.clone());
-        Ok(rows)
-    }
     async fn meta(&self, id: &str) -> Api<Value> {
-        if !self.allowed(id) || !self.catalog().await?.iter().any(|r| r["id"] == id) {
+        if !self.allowed(id) || !self.catalog().await?.ids.contains(id) {
             return Err(stale());
         }
         let mut v = self
@@ -180,17 +146,21 @@ impl Worker {
     }
     async fn anchor(&self, id: &str, meta: &Value, turns: &[Value]) -> Option<Value> {
         let title = meta["name"].as_str().filter(|s| !s.is_empty())?;
-        let text = turns.last()?["input"]
+        let turn = turns.last()?;
+        let text = items(&turn["timeline"])
+            .iter()
+            .rev()
+            .find(|item| item["type"] == "user")
+            .map(|item| &item["text"])
+            .unwrap_or(&turn["input"])
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 64000)?;
-        if self
-            .rows
-            .lock()
-            .await
-            .1
-            .iter()
-            .any(|r| r["id"] != id && r["name"] == title)
-        {
+        if self.rows.lock().await.as_ref().is_none_or(|catalog| {
+            catalog
+                .rows
+                .iter()
+                .any(|r| r["id"] != id && r["name"] == title)
+        }) {
             return None;
         }
         Some(json!({"title":title,"anchors":[text]}))
@@ -198,6 +168,8 @@ impl Worker {
     async fn state(&self, s: &str, id: &str) -> Api<Value> {
         let m = self.meta(id).await?;
         let mut turns = self.history(id).await?;
+        let mut link = None;
+        let mut feed = None;
         let mut v = json!({"id":id,"name":m["name"],"ready":false,"historyReady":true,"turns":[],"model":m["model"],"reasoningEffort":m["reasoningEffort"],"connectionMode":"history","connectionNotice":"由 Mac 上的 Codex 继续此聊天","projectFiles":m["cwd"].is_string(),"macSubmit":true,"writable":true});
         let job = self
             .jobs
@@ -205,8 +177,13 @@ impl Worker {
             .await
             .get(id)
             .filter(|j| !j.tx.is_closed())
-            .map(|j| j.turn.clone());
-        if let Some(turn) = job {
+            .map(|j| (j.turn.clone(), j.preview.clone()));
+        if let Some((turn, preview)) = job {
+            if let Ok(text) = preview.lock()
+                && !text.text.is_empty()
+            {
+                v["streamReply"] = json!(text.text);
+            }
             v["activeTurnId"] = json!(turn);
             v["ready"] = json!(true);
             v["connectionMode"] = json!("macRun");
@@ -232,11 +209,16 @@ impl Worker {
                 }
             }
             v["ready"] = json!(true);
-            v["connectionMode"] = json!("native");
+            v["connectionMode"] = json!(if live.control() {
+                "appServer"
+            } else {
+                "native"
+            });
+            v["runtimeStatus"] = live.snapshot["thread"]["status"]["type"].clone();
             v["writable"] = json!(live.can_send);
-            v["capabilities"] = json!({"start":live.can_send,"steer":live.can_send,"attachments":live.can_send,"model":live.model});
+            v["capabilities"] = json!({"start":live.can_send,"steer":live.can_send && !live.control(),"attachments":live.can_send,"model":live.model});
             v["questions"] = json!(native::pending(&live.snapshot));
-            v["capabilities"]["answer"] = json!(live.can_send);
+            v["capabilities"]["answer"] = json!(live.can_send && !live.control());
             let flags = items(&live.snapshot["thread"]["status"]["activeFlags"]);
             v["attentionRequests"] = json!(
                 flags
@@ -249,20 +231,32 @@ impl Worker {
                     })
                     .collect::<Vec<_>>()
             );
-            v["connectionNotice"] = json!("桌面会话已连接");
+            let direct = live.control();
+            if direct && let Some(turn) = v["activeTurnId"].as_str().map(str::to_owned) {
+                feed = self.attach_feed(s, id, &turn, live).await;
+                if let Some(current) = feed.as_mut() {
+                    v["streamReply"] = json!(current.text());
+                    v["streaming"] = true.into();
+                }
+                v["capabilities"]["steer"] = true.into();
+                v["capabilities"]["interrupt"] = true.into();
+                v["writable"] = true.into();
+            }
+            v["connectionNotice"] = json!(if direct {
+                "已直连本机 Codex 运行时"
+            } else {
+                "桌面会话已连接"
+            });
         } else if let Some(req) = self.anchor(id, &m, &turns).await {
-            if let Ok(w) = native::window(req).await {
+            if let Ok(w) = native::window(req.clone()).await {
                 match string(&w["state"]) {
                     "connected" => {
-                        v["windowLinked"] = json!(true);
-                        v["windowBlocked"] = json!(w["draft"] == true || w["busy"] == true);
-                        v["connectionNotice"] = json!("桌面窗口已连接");
-                        if turns.last().is_some_and(|t| {
-                            t["status"] != "completed"
-                                && !items(&t["agentMessages"]).contains(&w["reply"])
-                        }) {
-                            v["windowReply"] = w["reply"].clone()
+                        window::apply(&mut v, &w);
+                        if let Some(last) = turns.last() {
+                            v["windowTurnId"] = last["id"].clone();
+                            window::reconcile(&mut v, last);
                         }
+                        link = Some(window::Link::new(req, w));
                     }
                     "permission" => v["windowPermission"] = json!(true),
                     "mismatch" => {
@@ -273,13 +267,18 @@ impl Worker {
                 }
             }
         }
-        if v["ready"] != true && m["status"]["type"] == "active" {
+        if v["ready"] != true
+            && v["windowBusy"] != true
+            && v["windowPending"] != true
+            && m["status"]["type"] == "active"
+        {
             v["recordedActivity"] = json!({"label":"正在思考…"})
         }
         if v["ready"] == true {
             v["macSubmit"] = json!(false)
         }
-        if (v["windowLinked"] == true || v["connectionMode"] == "native")
+        if v["windowMinimized"] != true
+            && (v["windowLinked"] == true || v["connectionMode"] == "native")
             && let Some(last) = turns.last_mut()
         {
             native::activity(string(&m["name"]), last).await;
@@ -293,6 +292,9 @@ impl Worker {
             )
             .await
             .unwrap_or_default();
+        if v["windowBusy"] == true && queue["data"].is_array() {
+            v["protocolQueue"] = true.into();
+        }
         v["queuedMessages"] = json!(
             items(&queue["data"])
                 .iter()
@@ -304,22 +306,20 @@ impl Worker {
                         .map(|p| string(&p["text"]))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    json!({"id":e["id"],"prompt":prompt,"serverQueue":true})
+                    json!({"id":e["id"],"text":prompt,"serverQueue":true})
                 })
                 .collect::<Vec<_>>()
         );
-        v["turns"] = json!(turns);
+        v["turns"] = Value::Array(turns);
         let mut sessions = self.sessions.lock().await;
         let session = sessions
             .get_mut(s)
             .filter(|r| r.selected == id)
             .ok_or_else(stale)?;
-        session.window = v["windowLinked"] == true;
-        session.live = v["connectionMode"] == "native";
-        self.active
-            .lock()
-            .unwrap()
-            .insert(id.into(), v["ready"] == true);
+        session.route = Route::from_state(&v);
+        session.window = link;
+        session.feed = feed;
+        session.checked = Some(std::time::Instant::now());
         Ok(v)
     }
     async fn skills(&self, id: &str, cwd: &Value) -> Api<Vec<Value>> {
@@ -352,6 +352,37 @@ impl Worker {
         }
         Ok(skills)
     }
+    // Keep binary bodies out of the JSON command path. Disk I/O and hashing
+    // run off the async executor, with the upload lock protecting quotas.
+    pub async fn upload(&self, session: &str, query: &Value, bytes: Bytes) -> Api<Value> {
+        let id = string(&query["threadId"]);
+        self.selected(session, id).await?;
+        self.meta(id).await?;
+        let mut uploads = self.uploads.clone().lock_owned().await;
+        self.selected(session, id).await?;
+        let (owner, thread, name) = (
+            session.to_owned(),
+            id.to_owned(),
+            string(&query["name"]).to_owned(),
+        );
+        tokio::task::spawn_blocking(move || uploads.put(&owner, &thread, &name, &bytes))
+            .await
+            .map_err(|_| err(500, "附件保存失败"))?
+    }
+    pub async fn download(&self, session: &str, query: &Value) -> Api<Vec<u8>> {
+        let id = string(&query["threadId"]);
+        self.selected(session, id).await?;
+        let m = self.meta(id).await?;
+        let history = self.history(id).await?;
+        let key = string(&query["id"]).to_owned();
+        self.selected(session, id).await?;
+        let bytes =
+            tokio::task::spawn_blocking(move || files::download(&history, &key, string(&m["cwd"])))
+                .await
+                .map_err(|_| err(500, "文件读取失败"))??;
+        self.selected(session, id).await?;
+        Ok(bytes)
+    }
     pub async fn call(&self, op: &str, a: Value) -> Api<Value> {
         let s = string(&a["session"]);
         let input = &a["input"];
@@ -371,16 +402,32 @@ impl Worker {
                 self.changed();
                 Ok(json!(true))
             }
-            "chats" => Ok(json!(
-                self.active
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(id, ready)| json!({"id":id,"ready":ready}))
-                    .collect::<Vec<_>>()
-            )),
+            "chats" => {
+                let sessions = self.sessions.lock().await;
+                let mut chats = HashMap::new();
+                for session in sessions.values().filter(|s| {
+                    s.checked
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(45))
+                }) {
+                    let row = chats.entry(&session.selected).or_insert_with(|| {
+                        json!({
+                            "id":session.selected,"ready":false,"windowLinked":false
+                        })
+                    });
+                    if session.route.live() {
+                        row["ready"] = true.into();
+                    }
+                    match session.route {
+                        Route::AppServer => row["appServer"] = true.into(),
+                        Route::Window => row["windowLinked"] = true.into(),
+                        Route::Owned => row["macRun"] = true.into(),
+                        _ => {}
+                    }
+                }
+                Ok(Value::Array(chats.into_values().collect()))
+            }
             "threads" => Ok(
-                json!({"threads":self.catalog().await?,"canCreateThreads":self.config["allowSelectedChats"]}),
+                json!({"threads":self.catalog().await?.rows,"canCreateThreads":self.config["allowSelectedChats"]}),
             ),
             "select" => {
                 let ticket = {
@@ -388,9 +435,22 @@ impl Worker {
                     let r = sessions.entry(s.into()).or_default();
                     r.revision += 1;
                     r.selected.clear();
+                    r.checked = None;
+                    r.window = None;
+                    r.feed = None;
                     r.revision
                 };
-                self.meta(id).await?;
+                let meta = self.meta(id).await?;
+                // Opening a deep link restores a minimized window. A title-only
+                // probe can suppress that side effect, but never authorize use.
+                let already_open = input["openDesktop"] == true
+                    && (native::Live::shared(id).await
+                        || (meta["name"].is_string()
+                            && native::window(
+                                json!({"title":meta["name"],"anchors":[],"checkOpen":true}),
+                            )
+                            .await
+                            .is_ok_and(|r| r["state"] == "open" && r["minimized"] == true)));
                 let mut sessions = self.sessions.lock().await;
                 let row = sessions
                     .get_mut(s)
@@ -398,10 +458,10 @@ impl Worker {
                     .ok_or_else(stale)?;
                 row.selected = id.into();
                 row.baseline = None;
-                row.window = false;
-                row.live = false;
+                row.route = Route::History;
+                drop(sessions);
                 let mut result = json!({"selected":id});
-                if input["openDesktop"] == true {
+                if input["openDesktop"] == true && !already_open {
                     if tokio::process::Command::new("/usr/bin/open")
                         .arg(format!("codex://threads/{id}"))
                         .status()
@@ -430,35 +490,30 @@ impl Worker {
                     .get(s)
                     .map(|r| r.selected.clone())
                     .unwrap_or_default();
-                let mut rows = if selected.is_empty() {
-                    vec![]
-                } else {
-                    vec![self.state(s, &selected).await?]
-                };
-                if q["delta"] == "1" && !rows.is_empty() {
-                    let mut sessions = self.sessions.lock().await;
-                    let current = sessions
-                        .get_mut(s)
-                        .filter(|r| r.selected == selected)
-                        .ok_or_else(stale)?;
-                    let turns = rows[0]["turns"].as_array_mut().ok_or_else(stale)?;
-                    let hashes = turns
-                        .iter()
-                        .map(|t| (string(&t["id"]).to_owned(), hash(t.to_string().as_bytes())))
-                        .collect::<HashMap<_, _>>();
-                    let previous = current
-                        .baseline
-                        .replace((a["version"].as_u64().unwrap_or(0), hashes.clone()));
-                    if let Some((base, old)) =
-                        previous.filter(|(base, _)| q["after"] == base.to_string())
-                    {
-                        let order = turns.iter().map(|t| t["id"].clone()).collect::<Vec<_>>();
-                        turns.retain(|t| old.get(string(&t["id"])) != hashes.get(string(&t["id"])));
-                        rows[0]["turnOrder"] = json!(order);
-                        return Ok(json!({"threads":rows,"sync":"delta","baseVersion":base}));
+                if selected.is_empty() {
+                    return Ok(json!({"threads":[]}));
+                }
+                let mut row = self.state(s, &selected).await?;
+                let mut response = json!({});
+                if q["delta"] == "1" {
+                    let turns = row["turns"].as_array_mut().ok_or_else(stale)?;
+                    let baseline =
+                        delta::Baseline::build(a["version"].as_u64().unwrap_or(0), turns);
+                    let patch = {
+                        let mut sessions = self.sessions.lock().await;
+                        let current = sessions
+                            .get_mut(s)
+                            .filter(|r| r.selected == selected)
+                            .ok_or_else(stale)?;
+                        baseline.update(&mut current.baseline, &q["after"], turns)
+                    };
+                    if let Some((base, order)) = patch {
+                        row["turnOrder"] = order;
+                        response = json!({"sync":"delta","baseVersion":base});
                     }
                 }
-                Ok(json!({"threads":rows}))
+                response["threads"] = Value::Array(vec![row]);
+                Ok(response)
             }
             "usage" => {
                 let r = self
@@ -504,24 +559,23 @@ impl Worker {
                 }
                 c.request("thread/name/set", json!({"threadId":new_id,"name":name}))
                     .await?;
-                self.rows.lock().await.0 = 0;
+                self.rows.lock().await.take();
                 self.changed();
                 Ok(json!({"id":new_id,"name":name}))
             }
             _ => {
-                let (window, live) = self.selected(s, id).await?;
+                let route = self.selected(s, id).await?;
                 let m = self.meta(id).await?;
                 match op {
-                    "file" => {
-                        let history = self.history(id).await?;
-                        self.selected(s, id).await?;
-                        files::download(&history, string(&q["id"]), string(&m["cwd"]))
-                    }
                     "project-files" => files::list(string(&m["cwd"]), string(&q["dir"])),
+                    "models" if route == Route::Window => Ok(json!({
+                        "models":[],"current":{"model":m["model"],"effort":m["reasoningEffort"]},
+                        "modelSelectionMode":"window"
+                    })),
                     "models" => {
                         let models=self.reader.pages(&self.bin,"model/list",json!({"limit":100,"includeHidden":false})).await?.into_iter().filter(|r|r["hidden"]!=true).map(|r|json!({"model":r["model"],"displayName":r["displayName"],"description":r["description"],"defaultEffort":r["defaultReasoningEffort"],"efforts":items(&r["supportedReasoningEfforts"]).iter().map(|o|&o["reasoningEffort"]).collect::<Vec<_>>()})).collect::<Vec<_>>();
                         Ok(
-                            json!({"models":models,"current":{"model":m["model"],"effort":m["reasoningEffort"]},"modelSelectionMode":if window{"window"}else{"nextTurn"}}),
+                            json!({"models":models,"current":{"model":m["model"],"effort":m["reasoningEffort"]},"modelSelectionMode":"nextTurn"}),
                         )
                     }
                     "commands" => {
@@ -546,15 +600,9 @@ impl Worker {
                         .collect::<Vec<_>>();
                         Ok(json!({"skills":skills,"commands":commands}))
                     }
-                    "upload" => {
-                        self.uploads
-                            .lock()
-                            .await
-                            .put(s, id, string(&q["name"]), string(&a["data"]))
-                    }
                     "cancel" => self.uploads.lock().await.cancel(s, id, string(&q["id"])),
                     "command" => {
-                        let result = self.command(s, id, input, &m, window, live).await;
+                        let result = self.command(s, id, input, &m, route).await;
                         self.changed();
                         result
                     }
@@ -571,11 +619,99 @@ impl Worker {
         id: &str,
         input: &Value,
         m: &Value,
-        window: bool,
-        live: bool,
+        route: Route,
     ) -> Api<Value> {
         let op = string(&input["op"]);
-        if op == "answer" && live {
+        let window = route == Route::Window;
+        let live = route.live();
+        let control = route == Route::AppServer;
+        if input["desktopWindow"] == true && !window {
+            return Err(stale());
+        }
+        if matches!(op, "window-follow-up" | "window-interrupt" | "window-queue") {
+            if !window
+                || !valid_id(string(&input["turnId"]))
+                || input["desktopWindow"] != true
+                || !input["effort"].is_null()
+                || !input["model"].is_null()
+                || !input["attachmentIds"].is_null()
+                || !input["skillId"].is_null()
+            {
+                return Err(stale());
+            }
+            let text = string(&input["text"]);
+            if op == "window-interrupt" && (input["confirmed"] != true || !input["text"].is_null())
+            {
+                return Err(stale());
+            }
+            if op != "window-interrupt"
+                && (text.trim().is_empty() || text.encode_utf16().count() > 16000)
+            {
+                return Err(err(400, "请输入 1 到 16000 字符的跟进消息"));
+            }
+            let turns = self.history(id).await?;
+            if !turns
+                .last()
+                .is_some_and(|t| t["id"] == input["turnId"] && !window::finished(t))
+            {
+                return Err(stale());
+            }
+            let mut req = self.anchor(id, m, &turns).await.ok_or_else(stale)?;
+            if self.selected(s, id).await? != Route::Window {
+                return Err(stale());
+            }
+            if op == "window-queue" {
+                // Use a dedicated protocol connection. No resume, lock transfer,
+                // retry, or fallback to injecting text in the editor.
+                let mut client = rpc::Client::connect(&self.bin).await?;
+                let frame = native::window(req).await?;
+                if frame["state"] != "connected"
+                    || frame["busy"] != true
+                    || !self
+                        .history(id)
+                        .await?
+                        .last()
+                        .is_some_and(|t| t["id"] == input["turnId"] && !window::finished(t))
+                    || self.selected(s, id).await? != Route::Window
+                {
+                    return Err(stale());
+                }
+                return window::enqueue(&mut client, id, text).await;
+            }
+            if op == "window-interrupt" {
+                req["interrupt"] = true.into();
+                let result = native::window(req).await?;
+                if result["state"] != "interruptRequested" {
+                    return Err(err(409, "未确认停止请求，请检查电脑上的任务状态"));
+                }
+                return Ok(
+                    json!({"accepted":true,"via":"desktopWindow","delivery":"interruptRequested"}),
+                );
+            }
+            req["message"] = json!(text);
+            req["followUp"] = true.into();
+            let result = native::window(req).await?;
+            return match string(&result["state"]) {
+                "steered" | "queued" => {
+                    Ok(json!({"accepted":true,"via":"desktopWindow","delivery":result["state"]}))
+                }
+                "draft" => Ok(json!({"accepted":false,"via":"desktopWindow","delivery":"draft"})),
+                "occupied" => Err(err(409, "电脑有草稿或任务已结束，请核对后再操作")),
+                _ => Err(err(409, "未确认跟进结果，请先检查电脑窗口，不要重复发送")),
+            };
+        }
+        if input["requireAppServer"] == true && !control {
+            return Err(stale());
+        }
+        if control
+            && op != "start"
+            && (!matches!(op, "steer" | "interrupt")
+                || input["requireAppServer"] != true
+                || !valid_id(string(&input["turnId"])))
+        {
+            return Err(stale());
+        }
+        if op == "answer" && route == Route::Tools {
             let c = native::Live::discover(id).await.ok_or_else(stale)?;
             let reply = native::answer(&c.snapshot, input)?;
             self.selected(s, id).await?;
@@ -600,12 +736,24 @@ impl Worker {
             .get(id)
             .filter(|j| !j.tx.is_closed())
             .map(|j| (j.turn.clone(), j.tx.clone()));
+        if control && job.is_some() {
+            return Err(stale());
+        }
         if let Some((turn, _)) = &job {
             if op == "start" || input["turnId"] != *turn {
                 return Err(stale());
             }
-        } else if op == "interrupt" || op == "steer" && !live {
+        } else if op == "interrupt" && !control || op == "steer" && !live {
             return Err(stale());
+        }
+        if control && op == "interrupt" {
+            if input["confirmed"] != true
+                || !input["text"].is_null()
+                || !input["attachmentIds"].is_null()
+                || !input["skillId"].is_null()
+            {
+                return Err(stale());
+            }
         }
         let mut text = string(&input["text"]).to_owned();
         if let Some(key) = input["skillId"].as_str() {
@@ -646,11 +794,16 @@ impl Worker {
                 return Err(err(409, "请重新选择模型和思考强度"));
             }
         }
-        let paths = self
-            .uploads
-            .lock()
-            .await
-            .take(s, id, &input["attachmentIds"])?;
+        let paths = if input["attachmentIds"].is_null() {
+            Vec::new()
+        } else {
+            let mut uploads = self.uploads.clone().lock_owned().await;
+            let (owner, thread, keys) =
+                (s.to_owned(), id.to_owned(), input["attachmentIds"].clone());
+            tokio::task::spawn_blocking(move || uploads.take(&owner, &thread, &keys))
+                .await
+                .map_err(|_| err(500, "附件校验失败"))??
+        };
         if !paths.is_empty() {
             let names = paths
                 .iter()
@@ -696,7 +849,12 @@ impl Worker {
         }
         if live {
             let mut c = native::Live::discover(id).await.ok_or_else(stale)?;
-            self.selected(s, id).await?;
+            if self.selected(s, id).await? != route || c.control() != control {
+                return Err(stale());
+            }
+            if control {
+                return c.operate_control(id, input, Value::Array(parts)).await;
+            }
             return c.send(id, &text, input).await;
         }
         let turns = self.history(id).await?;
@@ -748,18 +906,29 @@ impl Worker {
             .to_owned();
         if result["turn"]["status"] != "completed" {
             let (tx, mut rx) = mpsc::channel::<Control>(4);
-            self.jobs.lock().await.insert(
+            let preview = Arc::new(std::sync::Mutex::new(stream::Preview::default()));
+            let mut jobs = self.jobs.lock().await;
+            jobs.retain(|_, job| !job.tx.is_closed());
+            jobs.insert(
                 id.into(),
                 Job {
+                    preview: preview.clone(),
                     turn: turn.clone(),
                     tx,
                 },
             );
+            drop(jobs);
             let change = self.change.clone();
+            let thread = id.to_owned();
+            let active_turn = turn.clone();
             tokio::spawn(async move {
                 while !c.finished {
                     tokio::select! {
-                    row=c.next()=>{if row.is_err(){break}change.send_modify(|v|*v+=1)},
+                    row=c.next()=>{
+                        let Ok(row)=row else {break};
+                        if let Ok(mut text)=preview.lock(){text.accept(&row,&thread,&active_turn);}
+                        change.send_modify(|v|*v+=1)
+                    },
                     msg=rx.recv()=>{let Some((args,done))=msg else{break};let method=if args["turnId"].is_string(){"turn/interrupt"}else{"turn/steer"};
                     let result=c.request(method,args).await.map(|_|json!({"accepted":true}));let _=done.send(result);}
                     }
@@ -789,4 +958,46 @@ mod tests {
         w.call("revoke", json!({"session":"device"})).await.unwrap();
         assert!(w.selected("device", "t").await.is_err());
     }
+}
+
+#[tokio::test]
+async fn only_recent_selected_sessions_report_desktop_state() {
+    let worker = Worker::new(&json!({}));
+    let now = std::time::Instant::now();
+    {
+        let mut sessions = worker.sessions.lock().await;
+        for (device, live, age) in [
+            ("window", false, 0),
+            ("live", true, 0),
+            ("expired", true, 46),
+        ] {
+            sessions.insert(
+                device.into(),
+                Session {
+                    selected: "chat".into(),
+                    route: if live { Route::Tools } else { Route::Window },
+                    checked: Some(now - Duration::from_secs(age)),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let chats = || worker.call("chats", json!({}));
+    assert_eq!(
+        chats().await.unwrap(),
+        json!([{"id":"chat","ready":true,"windowLinked":true}])
+    );
+    worker
+        .call("revoke", json!({"session":"live"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        chats().await.unwrap(),
+        json!([{"id":"chat","ready":false,"windowLinked":true}])
+    );
+    worker
+        .call("revoke", json!({"session":"window"}))
+        .await
+        .unwrap();
+    assert_eq!(chats().await.unwrap(), json!([]));
 }
