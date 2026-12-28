@@ -9,7 +9,6 @@
   --on: white;
   --tint: #e3f2ea;
   --red: #b33c32;
-  --hover: #e9edea;
   --shadow: 0 12px 44px #183b2710;
   font:
     15px/1.55 -apple-system,
@@ -32,7 +31,6 @@
   --on: #103729;
   --tint: #213e33;
   --red: #ff9886;
-  --hover: #303834;
 }
 * {
   box-sizing: border-box;
@@ -97,17 +95,10 @@ button:disabled {
   opacity: 0.45;
   cursor: default;
 }
-button:hover:enabled {
-  background: var(--hover);
-}
-.primary,
-.primary:enabled:hover {
+.primary {
   background: var(--accent);
   color: var(--on);
   font-weight: 600;
-}
-.primary:enabled:hover {
-  filter: brightness(1.1);
 }
 :focus-visible {
   outline: 2px solid var(--accent);
@@ -616,7 +607,6 @@ iframe {
   --tint: #007aff18;
   --accent: #006bef;
   --on: #fff;
-  --hover: #1c4e9712;
   --sheet: #f7faffc9;
   --frost: #ebf4ffd6;
   --rim: #ffffffdb;
@@ -635,7 +625,6 @@ iframe {
   --tint: #4394ff33;
   --accent: #77bcff;
   --on: #fff;
-  --hover: #d9eeff15;
   --sheet: #171a25c9;
   --frost: #151b2cd9;
   --rim: #f0f8ff45;
@@ -808,16 +797,33 @@ button:active:enabled {
     0 2px 5px #172c5512,
     0 0 0 0.5px var(--line);
 }
-:is(#pairForm, #unlockForm) .row button:hover,
-#content button:not(.primary):hover,
-#models:hover,
-#sync:hover,
-#settings:hover,
-#usage:hover {
-  background: var(--surface);
+/* Tint the existing surface so selected rows, icons and gradients keep their state. */
+@media (hover: hover) {
+  button {
+    position: relative;
+  }
+  button::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    background: var(--accent);
+    opacity: 0;
+  }
+  button:is(.primary, .recording)::after {
+    background: white;
+  }
+  button:enabled:hover::after {
+    opacity: 0.14;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button::after {
+      transition: opacity 120ms;
+    }
+  }
 }
-.primary,
-.primary:enabled:hover {
+.primary {
   background: linear-gradient(180deg, #278eff, #0064ee);
   box-shadow:
     inset 0 1px 1px #ffffff70,

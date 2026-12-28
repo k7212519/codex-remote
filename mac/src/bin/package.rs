@@ -273,8 +273,7 @@ fn main() -> Result<()> {
         contents.join("Info.plist"),
         include_str!("../../Info.plist").replace("$VERSION", env!("CARGO_PKG_VERSION")),
     )?;
-    let signer = env::var("CODEX_REMOTE_SIGN_IDENTITY")
-        .unwrap_or_else(|_| "Codex Remote Local Signing".into());
+    let signer = env::var("CODEX_REMOTE_SIGN_IDENTITY").unwrap_or_else(|_| "-".into());
     for f in [&bridge, &activity, &form, &app] {
         run(Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", &signer])

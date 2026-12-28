@@ -88,8 +88,57 @@ enum DirectRuntime {
 }
 
 extension Menu {
+    // Only the native account switch completion can trigger this restart.
+    func restartDesktopAfterSwitch() {
+        let identifier = "com.openai.codex"
+        guard !restartingDesktop, !preparingDesktop else { return }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier:identifier)
+        guard !running.isEmpty else { return }
+        func failed(_ detail:String) {
+            restartingDesktop = false
+            let alert = NSAlert()
+            alert.messageText = "账号已切换，桌面应用未能自动重启"
+            alert.informativeText = detail
+            alert.enableButtonHover()
+            alert.runModal()
+        }
+        guard running.count == 1, let desktop = running.first, let url = desktop.bundleURL else {
+            failed("无法确定要重启的 Codex 实例，请手动重新打开。")
+            return
+        }
+        restartingDesktop = true
+        // A pending direct launch already owns the relaunch on termination.
+        let direct = waitingForExit != nil
+        guard desktop.terminate() else {
+            failed("桌面应用拒绝退出，请保存工作后手动重启。")
+            return
+        }
+        let deadline = Date().addingTimeInterval(30)
+        func waitForExit() {
+            if !desktop.isTerminated {
+                guard Date() < deadline else {
+                    failed("桌面应用尚未退出，请检查退出提示并手动重启。")
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.25) { waitForExit() }
+                return
+            }
+            guard !direct, NSRunningApplication.runningApplications(withBundleIdentifier:identifier).isEmpty else {
+                restartingDesktop = false
+                return
+            }
+            NSWorkspace.shared.openApplication(at:url,configuration:NSWorkspace.OpenConfiguration()) { app,error in
+                DispatchQueue.main.async {
+                    self.restartingDesktop = false
+                    if app == nil { failed(error?.localizedDescription ?? "请手动打开 Codex。") }
+                }
+            }
+        }
+        waitForExit()
+    }
+
     @objc func directLaunch(_ item: NSMenuItem) {
-        guard !preparingDesktop else {return}
+        guard !preparingDesktop, !restartingDesktop else {return}
         let center = NSWorkspace.shared.notificationCenter
         if let observer = waitingForExit {
             center.removeObserver(observer)
@@ -108,6 +157,7 @@ extension Menu {
             "此模式使用桌面版自带的 Codex 和仅限本机用户的共享服务。服务可在关闭窗口后继续运行。已授权的手机可读取回复、插话和停止任务。不会自动打开局域网访问。"
         alert.addButton(withTitle: running == nil ? "启动" : "等待退出")
         alert.addButton(withTitle: "取消")
+        alert.enableButtonHover()
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         if let running, !running.isTerminated {
             item.title = "取消等待 ChatGPT 退出"
@@ -154,6 +204,7 @@ extension Menu {
         let alert = NSAlert()
         alert.messageText = "协议直连启动未完成"
         alert.informativeText = message
+        alert.enableButtonHover()
         alert.runModal()
     }
 }

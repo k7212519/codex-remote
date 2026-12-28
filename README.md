@@ -16,7 +16,7 @@ Codex Remote 是一个 macOS 原生应用。用手机浏览器配对后，可以
 
 拖动窗口顶部可移动窗口，拖动边缘或边角可调整大小。最小窗口为 690 × 490 点。关闭设置窗口后服务继续运行。点击 Dock 图标或菜单栏中的连接图标可重新打开设置。按 ⌘Q 退出应用并关闭服务。
 
-在 Mac 菜单栏选择「账号与唤醒」，可保存当前 ChatGPT 登录、提前登录多个账号并切换 Codex 默认账号。保存的账号凭据由 macOS 钥匙串管理。每个账号可单独设置每天、每周或间隔唤醒，无需启用局域网。唤醒默认关闭，执行时会向模型发送请求，可能消耗额度。切换后请核对已打开的桌面会话使用的账号。
+点击 Mac 菜单栏的连接图标，可查看各账号的剩余额度并快速切换。管理账号和唤醒任务时，打开「远程连接设置」→「账号与唤醒」。「已保存账号」自动收录本机默认的 ChatGPT 登录，可切换账号、查看每个账号的 5 小时和每周剩余额度及重置倒计时。登录凭据以未加密文件保存在本机用户的私有目录中，请勿分享。在「唤醒任务」中可多选账号立即唤醒或添加定时任务，无需启用局域网。每个任务可包含多个账号，同一账号也可加入多个任务，分别按每天、每周或固定间隔执行。唤醒默认关闭，执行时会向模型发送请求，可能消耗额度。切号成功后会自动重启正在运行的 Codex 桌面应用（包括集成 Codex 的 ChatGPT），请先保存工作。
 
 详细设置见 [macOS 使用指南](docs/macOS电脑端使用指南.md)。开发和维护可参考 [架构、性能与文件清理](docs/架构与优化.md) 和 [账号与唤醒实现](docs/Codex账号与唤醒实现.md)。
 
@@ -25,10 +25,10 @@ Codex Remote 是一个 macOS 原生应用。用手机浏览器配对后，可以
 准备 Rust 稳定版和 Xcode 命令行工具，在仓库根目录运行以下命令生成本机临时签名的应用。
 
 ```sh
-CODEX_REMOTE_SIGN_IDENTITY=- cargo run --manifest-path mac/Cargo.toml --locked --bin package
+cargo run --manifest-path mac/Cargo.toml --locked --bin package
 ```
 
-构建命令打印应用和 DMG 的路径，ZIP 位于同一目录。长期使用时可以先运行 `bash scripts/setup-mac-signing.sh` 创建固定的本机签名身份，之后省略 `CODEX_REMOTE_SIGN_IDENTITY=-`。本机签名不包含 Apple 公证。
+构建命令打印应用和 DMG 的路径，ZIP 位于同一目录。默认使用临时签名，无需配置证书。如需指定已有的签名身份，设置 `CODEX_REMOTE_SIGN_IDENTITY`。本机签名不包含 Apple 公证。
 
 - Rust 负责管理服务、网关和桌面协议，Swift/AppKit 提供原生界面和系统交互。桌面应用无需 Node.js 或 WebView。
 - 手机网页在浏览器中运行。构建器根据 [浏览器资源清单](mac/browser-assets.json) 下载并校验静态依赖，首次构建需要网络连接。
@@ -45,7 +45,7 @@ CODEX_REMOTE_SIGN_IDENTITY=- sh scripts/verify-mac-native.sh
 
 有 Node.js 22.7+ 时，可额外运行 `node --test scripts/test-web.mjs` 检查手机端的配对、权限和增量同步。
 
-本轮验证结果和已知限制见[直连与钥匙串验收](docs/直连与钥匙串验收.md)。
+早期版本的验证记录见[直连与钥匙串验收](docs/直连与钥匙串验收.md)。
 
 ## 数据与更新
 

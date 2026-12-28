@@ -2,6 +2,20 @@
 import AppKit
 typealias Object = [String:Any]
 final class Menu {
+    var switches = [String]()
+    var restarts = 0
+    func restartDesktopAfterSwitch() { restarts += 1 }
+    let accounts:[Object] = [
+        ["label":"name@example.test · plus · abcdef","id":"mock","active":true],
+        ["label":"a-longer-email-address@example.test · pro · bcdefg","id":"other","active":false]
+    ]
+    let tasks:[Object] = [
+        ["name":"早间唤醒","id":"morning","ids":["mock","other"],"schedule":["kind":"interval","hours":5],
+         "next":1900000000.0,"last":1899990000.0,"results":["mock":"唤醒成功","other":"唤醒失败"]],
+        ["name":"夜间唤醒","id":"evening","ids":["mock"],"schedule":["kind":"daily","time":"21:00"],"next":NSNull()]
+    ]
+    var accountState = Object()
+    var reads = [String]()
     var running=false
     var routes=[String]()
     func call(_ route:String,_ completion:@escaping(Object)->Void){
@@ -12,9 +26,19 @@ final class Menu {
     }
     func call(_ route:String,_ input:Object,_ completion:@escaping(Object)->Void){
         if route=="accounts" {
-            let account:Object = ["label":"name@example.test · plus · account","id":"mock","active":true,
-                "schedule":["kind":"interval","hours":5],"next":1900000000.0]
-            completion(["current":"name@example.test","rows":[account]])
+            if input["action"] as? String == "switch" {
+                let id = input["id"] as! String
+                switches.append(id)
+                var rows = accounts
+                for i in rows.indices { rows[i]["active"] = rows[i]["id"] as? String == id }
+                completion(["rows":rows,"tasks":tasks])
+            } else if input["action"] as? String == "quota" {
+                let id = input["id"] as! String
+                reads.append(id)
+                let now = floor(Date().timeIntervalSince1970)
+                completion(["fiveHour":["remainingPercent":id == "mock" ? 82.0 : 12.0,"resetsAt":now+5400],
+                            "weekly":["remainingPercent":46.0,"resetsAt":now+320000]])
+            } else { completion(accountState.merging(["rows":accounts,"tasks":tasks]) { current,_ in current }) }
             return
         }
         routes.append(route)
@@ -28,10 +52,57 @@ final class Menu {
     static func main(){
         _=NSApplication.shared
         let menu=Menu()
+        let reply:Object = ["rows":menu.accounts]
+        precondition(Settings.completedSwitch("switch",["id":"mock"],reply))
+        precondition(!Settings.completedSwitch("list",["id":"mock"],reply))
+        precondition(!Settings.completedSwitch("switch",["id":"other"],reply))
+        precondition(!Settings.completedSwitch("switch",["id":"mock"],["error":"failed","rows":menu.accounts]))
+        precondition(!Settings.completedSwitch("switch",["id":"mock"],["rows":[["id":"mock","active":true,"pending":true]]]))
         let window=NSWindow(contentRect:NSRect(x:0,y:0,width:890,height:604),styleMask:[.titled,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
         let panel=Settings(frame:window.contentView!.bounds)
         window.contentView!.addSubview(panel)
+        window.setFrameOrigin(NSPoint(x:-3000,y:0))
         panel.owner=menu
+        let thresholds: [(Double,NSColor)] = [(0,.systemRed),(4.99,.systemRed),(5,.systemOrange),
+            (19.99,.systemOrange),(20,.systemGreen),(100,.systemGreen)]
+        for (remaining,color) in thresholds {
+            precondition(MenuQuotaBar.color(for:remaining) == color)
+        }
+        let status = NSMenu()
+        status.addItem(.separator())
+        status.addItem(withTitle:"远程连接设置…", action:nil, keyEquivalent:"")
+        for _ in 0..<2 {
+            panel.menuWillOpen(status)
+            precondition(status.items.count == 4 && status.items[2].isSeparatorItem)
+            let entries = status.items.compactMap { $0.view }.flatMap(views)
+            let text = entries.compactMap { ($0 as? NSTextField)?.stringValue }
+            precondition(text.contains("● 当前"))
+            precondition(text.contains("name@example.test · plus"))
+            precondition(!text.contains { $0.contains("abcdef") || $0.contains("bcdefg") })
+            precondition(text.filter { $0.hasSuffix("%") } == ["82%","46%","12%","46%"])
+            let resets = entries.compactMap { $0 as? NSTextField }.filter { $0.stringValue.hasSuffix("后重置") }
+            precondition(resets.map { $0.stringValue } == ["1时30分后重置","3天16时后重置","1时30分后重置","3天16时后重置"])
+            precondition(resets.allSatisfy { $0.toolTip != nil && $0.intrinsicContentSize.width <= $0.frame.width })
+            let meters = entries.compactMap { $0 as? NSProgressIndicator }
+            precondition(meters.allSatisfy { $0 is MenuQuotaBar })
+            precondition(meters.map { $0.doubleValue } == [82,46,12,46])
+            for (meter,reset) in zip(meters,resets) {
+                precondition(meter.superview === reset.superview && reset.frame.maxY <= meter.frame.minY)
+            }
+            for item in status.items.compactMap({ $0.view }) {
+                precondition(item.frame.width < 300 && item.frame.height > 52)
+                let action = item.subviews.first { $0 is NSButton || ($0 as? NSTextField)?.stringValue == "● 当前" }!
+                for meter in views(item).compactMap({ $0 as? NSProgressIndicator }) {
+                    let rect = meter.convert(meter.bounds,to:item)
+                    precondition(rect.midY == action.frame.midY && rect.maxX < action.frame.minX)
+                }
+            }
+            let switches = entries.compactMap { $0 as? NSButton }
+            precondition(switches.count == 1 && switches[0].title == "切换" && switches[0].isEnabled)
+            panel.menuDidClose(status)
+        }
+        precondition(menu.reads == ["mock","other"])
+        window.orderBack(nil)
         panel.refresh()
         func click(_ title:String){
             let button=views(panel).compactMap{$0 as? NSButton}.first{$0.title==title || $0.accessibilityLabel()==title}
@@ -39,6 +110,29 @@ final class Menu {
             button!.performClick(nil)
             panel.layoutSubtreeIfNeeded()
         }
+        func checkHover(_ control:NSControl) {
+            let overlay = control.subviews.first{$0.identifier?.rawValue == "buttonHover"}!
+            precondition(overlay.frame == control.bounds && overlay.bounds.width > 0)
+            precondition(overlay.hitTest(.zero) == nil)
+            let center = NSPoint(x:overlay.bounds.midX,y:overlay.bounds.midY)
+            let event = NSEvent.mouseEvent(with:.mouseMoved,location:overlay.convert(center,to:nil),
+                modifierFlags:[],timestamp:0,windowNumber:window.windowNumber,context:nil,
+                eventNumber:0,clickCount:0,pressure:0)!
+            func pixels() -> Data {
+                let rep = overlay.bitmapImageRepForCachingDisplay(in:overlay.bounds)!
+                overlay.cacheDisplay(in:overlay.bounds,to:rep)
+                return rep.representation(using:.png,properties:[:])!
+            }
+            let normal = pixels()
+            overlay.mouseEntered(with:event)
+            precondition(pixels() != normal,"Missing hover color")
+            control.isEnabled = false
+            precondition(pixels() == normal,"Disabled control has hover color")
+            control.isEnabled = true
+            overlay.mouseExited(with:event)
+            precondition(pixels() == normal,"Hover didn't clear")
+        }
+        checkHover(views(panel).compactMap{$0 as? NSButton}.first{$0.title=="前往局域网设置"}!)
         click("前往局域网设置")
         click("▸ 高级设置")
         click("启用局域网访问")
@@ -61,6 +155,15 @@ final class Menu {
                     precondition(icon.symbolConfiguration != nil && icon.image?.isValid == true)
                     precondition(icon.superview!.bounds.contains(icon.frame) && icon.frame.width > 0)
                 }
+                if (1...4).contains(i) {
+                    let glyphs = views(panel).compactMap { $0 as? NSImageView }.filter { $0.identifier?.rawValue == "contentSymbol" }
+                    precondition(glyphs.count == 1)
+                    let glyph = glyphs[0]
+                    precondition(glyph.image?.isValid == true && glyph.symbolConfiguration != nil)
+                    precondition(glyph.alignmentRect(forFrame:glyph.frame).size == NSSize(width:26,height:26))
+                    precondition(glyph.contentTintColor == symbols[0].contentTintColor)
+                    precondition((glyph.layer?.backgroundColor?.alpha ?? 0) == 0)
+                }
                 let brand=views(panel).compactMap{$0 as? NSTextField}.first{$0.stringValue=="Codex Remote"}!
                 let logo=views(panel).compactMap{$0 as? NSImageView}.first{$0.identifier?.rawValue=="sidebarAppIcon"}!
                 precondition(logo.image?.isValid == true, "Missing app icon")
@@ -72,14 +175,61 @@ final class Menu {
                 precondition(scroll.documentView!.frame.width<=scroll.contentSize.width)
                 precondition(scroll.frame.maxX<=size.width)
                 if i == 5 {
-                    for title in ["添加账号…","保存当前账号","当前账号","定时唤醒…","立即唤醒","移除"] {
-                        let button = views(panel).compactMap{$0 as? NSButton}.first{$0.title==title}!
-                        let rect = button.convert(button.bounds,to:scroll.documentView)
-                        precondition(rect.minX >= 0 && rect.maxX <= scroll.contentSize.width && rect.width > 0, title)
+                    func checkButtons(_ titles:[String]) {
+                        for title in titles {
+                            let button = views(panel).compactMap{$0 as? NSButton}.first{$0.title==title}!
+                            let rect = button.convert(button.bounds,to:scroll.documentView)
+                            precondition(rect.minX >= 0 && rect.maxX <= scroll.contentSize.width && rect.width > 0, title)
+                        }
                     }
+                    func tab(_ index:Int) {
+                        let control = views(panel).compactMap{$0 as? NSSegmentedControl}.first!
+                        control.selectedSegment = index
+                        control.sendAction(control.action,to:control.target)
+                        panel.layoutSubtreeIfNeeded()
+                    }
+                    checkHover(views(panel).compactMap{$0 as? NSSegmentedControl}.first!)
+                    checkButtons(["添加账号…","刷新额度","切换","移除"])
+                    let labels = views(panel).compactMap{$0 as? NSTextField}
+                    precondition(labels.filter{$0.stringValue=="● 已登录"}.count == 1)
+                    let quotaLabels = labels.filter{$0.stringValue.hasSuffix("后重置") || $0.stringValue.hasSuffix("额度")}
+                    precondition(quotaLabels.count == 8)
+                    precondition(quotaLabels.allSatisfy{$0.frame.width >= $0.intrinsicContentSize.width})
+                    precondition(!views(panel).compactMap{$0 as? NSButton}.contains{$0.title.contains("唤醒")})
+                    let bars = views(panel).compactMap{$0 as? NSProgressIndicator}
+                    precondition(bars.map{$0.doubleValue} == [82,46,12,46])
+                    precondition(bars.allSatisfy{$0.frame.width > 60})
+                    tab(1)
+                    checkButtons(["添加唤醒任务…","立即唤醒…","编辑…","删除","暂停","恢复"])
+                    let text = views(panel).compactMap{($0 as? NSTextField)?.stringValue}
+                    precondition(text.contains("早间唤醒") && text.contains("夜间唤醒"))
+                    precondition(text.filter{$0 == "name@example.test · plus · abcdef"}.count == 2)
+                    precondition(text.contains("唤醒成功") && text.contains("唤醒失败"))
+                    precondition(views(panel).compactMap{$0 as? NSButton}.filter{$0.title=="编辑…"}.count == 2)
+                    precondition(views(panel).compactMap{$0 as? NSProgressIndicator}.isEmpty)
+                    tab(0)
                 }
             }
         }
+        precondition(menu.reads == ["mock","other"])
+        precondition(Settings.resetText(5400) == "1 小时 30 分后重置")
+        precondition(Settings.resetText(90000) == "1 天 1 小时后重置")
+        precondition(Settings.resetText(0) == "已到重置时间")
+        for immediate in [true,false] {
+            let picker = WakePicker(menu.accounts,immediate:immediate)
+            let boxes = views(picker).compactMap{$0 as? NSButton}
+            precondition(picker.ids.isEmpty)
+            boxes.first{$0.title == "全选"}!.performClick(nil)
+            precondition(picker.ids == ["mock","other"])
+            boxes.first{$0.title.contains("name@example.test")}!.performClick(nil)
+            precondition(picker.ids == ["other"])
+            precondition((picker.editor == nil) == immediate)
+            if let editor = picker.editor { precondition((editor.value() as! Object)["kind"] as? String == "daily") }
+        }
+        let editing = WakePicker(menu.accounts,immediate:false,task:menu.tasks[0])
+        precondition(editing.name.stringValue == "早间唤醒")
+        precondition(editing.ids == ["mock","other"])
+        precondition((editing.editor?.value() as? Object)?["hours"] as? Int == 5)
         for schedule:Object in [["kind":"daily","time":"08:30"],["kind":"weekly","time":"23:59","day":0],["kind":"interval","hours":5]] {
             let editor = WakeEditor(schedule)
             precondition(NSDictionary(dictionary:schedule).isEqual(to:editor.value() as! Object))
@@ -88,6 +238,30 @@ final class Menu {
         click("远程连接")
         click("停止服务")
         precondition(menu.routes==["pairing","pairing","revoke","web-tls","stop"])
+        for state:Object in [["loggingIn":true],["queued":["other"]],["warning":"无法读取默认登录"]] {
+            menu.accountState = state
+            panel.menuWillOpen(status)
+            let button = status.items[1].view!.subviews.compactMap { $0 as? NSButton }.first!
+            precondition(!button.isEnabled)
+            panel.menuDidClose(status)
+        }
+        var missing = menu.accounts
+        missing[1]["needsLogin"] = true
+        menu.accountState = ["rows":missing]
+        panel.menuWillOpen(status)
+        let missingItem = status.items[1].view!
+        precondition(missingItem.subviews.compactMap { $0 as? NSButton }.first?.title == "重新登录…")
+        panel.menuDidClose(status)
+        panel.go(5)
+        precondition(views(panel).compactMap { $0 as? NSButton }.contains { $0.title == "重新登录…" })
+        menu.accountState = [:]
+        panel.menuWillOpen(status)
+        let quickSwitch = status.items[1].view!.subviews.compactMap { $0 as? NSButton }.first!
+        precondition(quickSwitch.title == "切换" && menu.restarts == 0)
+        quickSwitch.performClick(nil)
+        panel.menuDidClose(status)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        precondition(menu.switches == ["other"] && menu.restarts == 1)
         print("AppKit settings smoke passed")
     }
 }

@@ -1,6 +1,5 @@
 // Exercise the real loopback manager with synthetic file logins in a separate
-// process. CODEX_HOME is isolated. Use the login keychain with a unique
-// service scoped to this temporary data root, then delete both test entries.
+// process. Both CODEX_HOME and the local credential store are isolated.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::{
@@ -71,7 +70,15 @@ impl Manager {
     fn idle(&self) -> Value {
         for _ in 0..100 {
             let data = self.accounts(json!({"action":"list"}));
-            if data["loggingIn"] == false && data["running"].is_null() {
+            if data["loggingIn"] == false
+                && data["running"].is_null()
+                && data["queued"] == json!([])
+                && data["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|t| t["remaining"] == json!([]))
+            {
                 return data;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -116,8 +123,10 @@ case "$*" in
   *" exec "*)
     test "$HOME" = "$CODEX_HOME"
     test -f "$CODEX_HOME/auth.json"
-    grep -q '"account_id":"one"' "$CODEX_HOME/auth.json"
-    echo wake >> "$0.calls"
+    if grep -q '"account_id":"one"' "$CODEX_HOME/auth.json"; then echo one >> "$0.calls"
+    else echo two >> "$0.calls"; fi
+    # Fail the second scheduled task for the same account.
+    if test "$(wc -l < "$0.calls")" -eq 5; then exit 1; fi
     exit 0;;
 esac
 while IFS= read -r request; do
@@ -127,6 +136,10 @@ while IFS= read -r request; do
       cp "$0.login" "$CODEX_HOME/auth.json"
       echo '{"id":2,"result":{"authUrl":"https://auth.openai.com/fixture","loginId":"fixture"}}'
       echo '{"method":"account/login/completed","params":{"success":true,"loginId":"fixture"}}';;
+    *'"method":"account/rateLimits/read"'*)
+      test "$HOME" = "$CODEX_HOME"
+      grep -q '"account_id":"two"' "$CODEX_HOME/auth.json"
+      echo '{"id":2,"result":{"accountId":"two","rateLimits":{"primary":{"usedPercent":27,"windowDurationMins":300,"resetsAt":1900000000},"credits":"secret-balance"}}}';;
     *'"method":"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}';;
   esac
 done
@@ -136,7 +149,10 @@ done
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
     let m = Manager::start(&root, &home);
     assert_eq!(m.post("accounts", "token", json!({"action":"list"})).0, 401);
-    let one = m.accounts(json!({"action":"save"}))["rows"][0]["id"].clone();
+    let first = m.accounts(json!({"action":"list"}));
+    assert_eq!(first["rows"][0]["active"], true);
+    let one = first["rows"][0]["id"].clone();
+    assert_eq!(m.accounts(json!({"action":"list"})), first);
     m.accounts(json!({"action":"login"}));
     let rows = m.idle()["rows"].as_array().unwrap().clone();
     assert_eq!(rows.len(), 2);
@@ -145,58 +161,166 @@ done
         fs::read_to_string(&desktop).unwrap(),
         auth("one").to_string()
     );
+    assert_eq!(
+        m.accounts(json!({"action":"quota","id":two})),
+        json!({"fiveHour":{"remainingPercent":73.0,"resetsAt":1900000000}})
+    );
+    assert_eq!(
+        fs::read_to_string(&desktop).unwrap(),
+        auth("one").to_string()
+    );
+    assert!(!bin.with_extension("calls").exists());
     m.accounts(json!({"action":"switch","id":two}));
     assert_eq!(
         fs::read_to_string(&desktop).unwrap(),
         auth("two").to_string()
     );
-    m.accounts(json!({"action":"schedule","id":one,"schedule":{"kind":"interval","hours":5}}));
-    m.accounts(json!({"action":"wake","id":one}));
+    let plan = json!({"kind":"interval","hours":5});
+    for bad in [json!([]), json!([one, one]), json!([one, "missing"])] {
+        for action in ["schedule", "wake"] {
+            assert!(
+                m.post(
+                    "accounts",
+                    "accountsToken",
+                    json!({"action":action,"ids":bad,"schedule":plan})
+                )
+                .0 >= 400
+            );
+        }
+    }
+    assert_eq!(m.idle()["tasks"], json!([]));
+    // Even identical schedules and account sets are independent tasks.
+    let batch =
+        m.accounts(json!({"action":"schedule","name":"工作日","ids":[one,two],"schedule":plan}));
+    assert_eq!(batch["tasks"].as_array().unwrap().len(), 1);
+    let first = &batch["tasks"][0];
+    assert_eq!(first["ids"], json!([one, two]));
+    let more = m.accounts(json!({"action":"schedule","ids":[one,two],"schedule":plan}));
+    assert_eq!(more["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(&more["tasks"][0], first);
+    let second = &more["tasks"][1]["id"];
+    assert_ne!(second, &first["id"]);
+    for bad in [
+        json!({"action":"editTask","taskId":second,"ids":[one,"missing"],"schedule":plan}),
+        json!({"action":"editTask","taskId":"missing","ids":[one],"schedule":plan}),
+        json!({"action":"schedule","id":one,"schedule":null}),
+        json!({"action":"deleteTask","taskId":"missing"}),
+    ] {
+        assert!(m.post("accounts", "accountsToken", bad).0 >= 400);
+        assert_eq!(m.idle()["tasks"], more["tasks"]);
+    }
+    let paused = m.accounts(json!({"action":"pauseTask","taskId":second}));
+    assert!(paused["tasks"][1]["next"].is_null());
+    assert_eq!(&paused["tasks"][0], first);
+    let edited = m.accounts(json!({"action":"editTask","taskId":second,"name":"晚上","ids":[one],"schedule":{"kind":"interval","hours":6}}));
+    assert!(edited["tasks"][1]["next"].is_null());
+    assert_eq!(edited["tasks"][1]["name"], "晚上");
+    assert_eq!(edited["tasks"][1]["ids"], json!([one]));
+    let resumed = m.accounts(json!({"action":"resumeTask","taskId":second}));
+    assert!(resumed["tasks"][1]["next"].is_number());
+    assert_eq!(&resumed["tasks"][0], first);
+    let wake = m.accounts(json!({"action":"wake","ids":[one,two]}));
+    assert_eq!(wake["queued"], json!([two]));
     let data = m.idle();
+    assert_eq!(data["tasks"], resumed["tasks"]);
     assert!(
         data["rows"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r["id"] == one && r["result"] == "唤醒成功")
+            .all(|r| r["result"] == "唤醒成功")
     );
     m.stop();
     let path = root.join("secrets/codex-accounts.local.json");
     let mut db: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(!db.to_string().contains("secret-"));
     assert!(
-        db.as_object()
+        db["entries"]
+            .as_object()
             .unwrap()
             .values()
-            .all(|e| e.get("auth").is_none() && e["keychain"] == true)
+            .all(|e| e.get("auth").is_none() && e["local"] == true && e.get("keychain").is_none())
     );
-    db[one.as_str().unwrap()]["next"] = json!(1);
+    let credentials = root.join("secrets/accounts");
+    assert_eq!(fs::read_dir(&credentials).unwrap().count(), 2);
+    db["tasks"][0]["next"] = json!(1);
+    db["tasks"][1]["next"] = json!(1);
     fs::write(&path, db.to_string()).unwrap();
     let m = Manager::start(&root, &home);
     let calls = bin.with_extension("calls");
     for _ in 0..100 {
-        if fs::read_to_string(&calls).unwrap().lines().count() == 2 {
+        if fs::read_to_string(&calls).unwrap().lines().count() == 5 {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let _ = m.idle();
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 2);
+    let done = m.idle();
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "one\ntwo\none\ntwo\none\n"
+    );
+    assert_eq!(
+        done["tasks"][0]["results"][one.as_str().unwrap()],
+        "唤醒成功"
+    );
+    assert_eq!(
+        done["tasks"][0]["results"][two.as_str().unwrap()],
+        "唤醒成功"
+    );
+    assert!(
+        done["tasks"][1]["results"][one.as_str().unwrap()]
+            .as_str()
+            .unwrap()
+            .contains("失败")
+    );
     assert_eq!(
         fs::read_to_string(&desktop).unwrap(),
         auth("two").to_string()
     );
     m.stop();
     let m = Manager::start(&root, &home);
-    m.idle();
-    m.accounts(json!({"action":"schedule","id":one,"schedule":null}));
+    assert_eq!(m.idle()["tasks"], done["tasks"]);
+    let deleted = m.accounts(json!({"action":"deleteTask","taskId":second}));
+    assert_eq!(deleted["tasks"], json!([done["tasks"][0]]));
+    m.stop();
+    // Recreate a shutdown after the first member was claimed. Only the
+    // unclaimed member should run on restart, with the same task deadline.
+    let mut interrupted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    interrupted["tasks"][0]["remaining"] = json!([two]);
+    interrupted["tasks"][0]["results"] = json!({one.as_str().unwrap():"上次执行中断，结果未知"});
+    fs::write(&path, interrupted.to_string()).unwrap();
+    let m = Manager::start(&root, &home);
+    let recovered = m.idle();
+    assert_eq!(recovered["tasks"][0]["next"], done["tasks"][0]["next"]);
+    assert_eq!(
+        recovered["tasks"][0]["results"][one.as_str().unwrap()],
+        "上次执行中断，结果未知"
+    );
+    assert_eq!(
+        recovered["tasks"][0]["results"][two.as_str().unwrap()],
+        "唤醒成功"
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "one\ntwo\none\ntwo\none\ntwo\n"
+    );
     m.accounts(json!({"action":"switch","id":one}));
-    m.accounts(json!({"action":"remove","id":two}));
-    m.accounts(json!({"action":"remove","id":one}));
+    let removed = m.accounts(json!({"action":"remove","id":two}));
+    assert_eq!(removed["tasks"][0]["ids"], json!([one]));
+    assert!(
+        removed["tasks"][0]["results"]
+            .get(two.as_str().unwrap())
+            .is_none()
+    );
+    assert_eq!(
+        m.accounts(json!({"action":"remove","id":one}))["tasks"],
+        json!([])
+    );
     assert_eq!(
         fs::read_to_string(&desktop).unwrap(),
         auth("one").to_string()
     );
-    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 6);
+    assert_eq!(fs::read_dir(&credentials).unwrap().count(), 0);
     m.stop();
 }

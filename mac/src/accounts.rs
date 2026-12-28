@@ -1,5 +1,6 @@
 // Local manager only. The paired gateway has no route to this module.
-mod keychain;
+mod credentials;
+mod quota;
 mod store;
 mod wake;
 use crate::*;
@@ -13,6 +14,8 @@ use wake::Schedule;
 pub(crate) struct State {
     login: Option<tokio::task::JoinHandle<()>>,
     running: Option<String>,
+    running_task: Option<String>,
+    queued: std::collections::VecDeque<String>,
     message: String,
     reschedule: Arc<Notify>,
 }
@@ -152,13 +155,36 @@ async fn switch(app: &App, vault: &mut Vault, home: &Path, id: &str) -> Api<()> 
     Ok(())
 }
 
+// Keep the single-account command compatible with existing editors. Validate
+// every target before writing a plan or dispatching a billable request.
+fn targets(input: &Value, vault: &Vault) -> Api<Vec<String>> {
+    let invalid = || err(400, "请选择唤醒账号，不能重复选择");
+    let ids: Vec<String> = match (input.get("ids"), input.get("id")) {
+        (Some(ids), None) => serde_json::from_value(ids.clone()).map_err(|_| invalid())?,
+        (None, Some(Value::String(id))) => vec![id.clone()],
+        _ => return Err(invalid()),
+    };
+    let mut seen = std::collections::HashSet::new();
+    if ids.is_empty() || ids.iter().any(|id| !seen.insert(id)) {
+        return Err(invalid());
+    }
+    if ids.iter().any(|id| !vault.entries.contains_key(id)) {
+        return Err(err(404, "账号不存在，请刷新"));
+    }
+    Ok(ids)
+}
+
 pub(crate) async fn handle(app: &Arc<App>, input: Value) -> Api<Value> {
     let mut state = app.accounts.lock().await;
     let home = desktop_home()?;
     let mut vault = Vault::load(&app.root)?;
     let action = input["action"].as_str().unwrap_or("");
     let id = input["id"].as_str().unwrap_or("");
-    if state.running.is_some() && matches!(action, "switch" | "wake" | "save" | "login" | "remove")
+    if (state.running.is_some() || !state.queued.is_empty())
+        && matches!(
+            action,
+            "switch" | "wake" | "save" | "login" | "remove" | "quota"
+        )
     {
         return Err(err(409, "正在唤醒，请稍后操作"));
     }
@@ -166,7 +192,8 @@ pub(crate) async fn handle(app: &Arc<App>, input: Value) -> Api<Value> {
         return Err(err(409, "请先完成或取消登录"));
     }
     match action {
-        "list" => {}
+        "list" => vault.import_default(&home)?,
+        "quota" => return quota::read(app, &mut vault, &home, id).await,
         "login" => return login(app, &mut state).await,
         "cancel" => {
             if let Some(task) = state.login.take() {
@@ -180,29 +207,24 @@ pub(crate) async fn handle(app: &Arc<App>, input: Value) -> Api<Value> {
         }
         "switch" => {
             switch(app, &mut vault, &home, id).await?;
-            state.message = "已更新默认登录，请在桌面核对账号，必要时重新打开桌面应用".into();
+            state.message = "已更新默认登录，请在桌面应用中核对账号".into();
         }
         "remove" => {
             vault.remove(id)?;
-            state.message = "已移除保存的账号和计划，默认登录保持不变".into();
+            state.message = "已从账号库和相关任务中移除账号，默认登录保持不变".into();
         }
-        "schedule" => {
-            let schedule: Option<Schedule> =
-                serde_json::from_value(input.get("schedule").cloned().ok_or(err(400, "缺少计划"))?)
-                    .map_err(|_| err(400, "唤醒计划无效"))?;
-            let e = vault.entry(id)?;
-            e.next = schedule
-                .as_ref()
-                .map(|s| s.next(chrono::Local::now()))
-                .transpose()?;
-            e.schedule = schedule;
-            vault.save()?;
-            state.message = "已更新唤醒计划".into();
+        "schedule" | "editTask" | "deleteTask" | "pauseTask" | "resumeTask" => {
+            state.message = wake::change_task(&mut vault, &state, action, &input)?;
+            state.reschedule.notify_one();
         }
-        "wake" => wake::launch(app, &mut state, &mut vault, id, false)?,
+        "wake" => {
+            let ids = targets(&input, &vault)?;
+            wake::launch(app, &mut state, &mut vault, &ids[0], None)?;
+            state.queued.extend(ids.into_iter().skip(1));
+        }
         _ => return Err(err(400, "未知账号操作")),
     }
-    if matches!(action, "schedule" | "remove" | "cancel") {
+    if matches!(action, "remove" | "cancel") {
         state.reschedule.notify_one();
     }
     vault.summary(&home, &state)

@@ -50,6 +50,7 @@ final class Menu: NSObject, NSApplicationDelegate {
     var closing = false
     var waitingForExit: NSObjectProtocol?
     var preparingDesktop = false
+    var restartingDesktop = false
     let session = URLSession(configuration:.ephemeral)
     var origin = ""
     var attempts = 0
@@ -96,14 +97,11 @@ final class Menu: NSObject, NSApplicationDelegate {
             entry.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?.withSymbolConfiguration(style)
         }
         addItem("远程连接设置…", "dot.radiowaves.left.and.right", #selector(overview), key: ",")
-        addItem("账号与唤醒…", "person.2", #selector(accounts))
-        addItem("访问密码…", "lock", #selector(accessSettings))
-        addItem("网页 HTTPS…", "checkmark.shield", #selector(webTLS))
         addItem("以协议直连启动 ChatGPT…", "bolt.horizontal.circle", #selector(directLaunch(_:)))
         addItem("授权窗口辅助同步…", "arrow.triangle.2.circlepath", #selector(authorize))
         menu.addItem(.separator())
         addItem("退出 Codex Remote", "power", #selector(quit), key: "q")
-        item.menu = menu
+
         window = NSWindow(contentRect:NSRect(x:0,y:0,width:890,height:604),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title = "Codex Remote"
         window.isReleasedWhenClosed = false
@@ -116,6 +114,9 @@ final class Menu: NSObject, NSApplicationDelegate {
         panel = Settings(frame:content.bounds)
         panel.autoresizingMask = [.width,.height]
         panel.owner = self
+        menu.insertItem(.separator(), at: 0)
+        menu.delegate = panel
+        item.menu = menu
         content.addSubview(panel)
         let dragArea = WindowDragArea(frame: NSRect(
             x: 8, y: content.bounds.maxY - 80, width: content.bounds.width - 16, height: 72
@@ -168,13 +169,20 @@ final class Menu: NSObject, NSApplicationDelegate {
         }
         session.dataTask(with:req){data,response,error in
             let value=data.flatMap{try? JSONSerialization.jsonObject(with:$0) as? Object}
-            DispatchQueue.main.async {completion(value ?? ["error":"连接服务暂时不可用"])}
+            // Deliver account updates while AppKit tracks the open status menu.
+            let reply = value ?? ["error":"连接服务暂时不可用"]
+            if route == "accounts" {
+                RunLoop.main.perform(inModes: [.common]) { completion(reply) }
+            } else {
+                DispatchQueue.main.async { completion(reply) }
+            }
         }.resume()
     }
     func fail(){
         let alert=NSAlert()
         alert.messageText="远程连接启动失败"
         alert.informativeText="请检查管理端口或是否已有旧版在运行。"
+        alert.enableButtonHover()
         alert.runModal()
         quit()
     }
@@ -185,14 +193,12 @@ final class Menu: NSObject, NSApplicationDelegate {
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
     @objc func overview(){show();panel.go(0)}
-    @objc func accounts(){show();panel.go(5)}
-    @objc func webTLS(){show();panel.go(4)}
-    @objc func accessSettings(){show();panel.go(3)}
     @objc func authorize(){
         if AXIsProcessTrusted() {
             let alert=NSAlert()
             alert.messageText="已获辅助功能权限"
             alert.informativeText="在手机列表点选聊天即可切换 Mac 窗口。发送前请保持电脑输入框为空。"
+            alert.enableButtonHover()
             alert.runModal()
         } else {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
