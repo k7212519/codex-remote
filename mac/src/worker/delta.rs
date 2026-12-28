@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Baseline {
     pub(super) version: u64,
+    snapshot: Option<[u8; 32]>,
     hashes: HashMap<String, [u8; 32]>,
 }
 impl Baseline {
@@ -15,7 +16,34 @@ impl Baseline {
             serde_json::to_writer(&mut buf, turn).expect("JSON value");
             hashes.insert(string(&turn["id"]).to_owned(), Sha256::digest(&buf).into());
         }
-        Self { version, hashes }
+        Self {
+            version,
+            hashes,
+            snapshot: None,
+        }
+    }
+    // Include order and every non-history field, especially control permissions,
+    // unanswered requests and queue state. Never retain a second transcript.
+    pub fn track(&mut self, metadata: &Value, turns: &[Value]) {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, metadata).expect("JSON value");
+        for turn in turns {
+            digest.update(self.hashes[string(&turn["id"])]);
+        }
+        if self.hashes.len() == turns.len() {
+            self.snapshot = Some(digest.finalize().into());
+        }
+    }
+    pub fn unchanged(&self, old: Option<&Self>, after: &Value) -> bool {
+        self.snapshot.is_some()
+            && old.is_some_and(|base| {
+                after == &base.version.to_string() && base.snapshot == self.snapshot
+            })
+    }
+    pub fn advance_partial(&mut self, version: u64) -> u64 {
+        // A fast stream/window update changes the visible metadata independently.
+        self.snapshot = None;
+        std::mem::replace(&mut self.version, version)
     }
     pub fn update(
         self,
@@ -58,4 +86,32 @@ fn deltas_preserve_order_remove_missing_turns_and_reset_on_version_gap() {
             .is_none()
     );
     assert_eq!(turns.len(), 1);
+}
+
+#[test]
+fn heartbeat_requires_identical_state_and_acknowledged_version() {
+    let rows = vec![json!({"id":"a"}), json!({"id":"b"})];
+    let build = |meta: Value, turns: &[Value]| {
+        let mut base = Baseline::build(3, turns);
+        base.track(&meta, turns);
+        base
+    };
+    let mut old = build(json!({"ready":true}), &rows);
+    let new = build(json!({"ready":true}), &rows);
+    assert!(new.unchanged(Some(&old), &json!("3")));
+    assert!(!new.unchanged(Some(&old), &json!("2")));
+    assert!(!build(json!({"ready":false}), &rows).unchanged(Some(&old), &json!("3")));
+    assert!(
+        !build(json!({"ready":true}), &[rows[1].clone(), rows[0].clone()])
+            .unchanged(Some(&old), &json!("3"))
+    );
+    assert!(
+        !build(
+            json!({"ready":true}),
+            &[json!({"id":"a","text":"new"}), rows[1].clone()]
+        )
+        .unchanged(Some(&old), &json!("3"))
+    );
+    assert_eq!(old.advance_partial(4), 3);
+    assert!(!new.unchanged(Some(&old), &json!("4")));
 }

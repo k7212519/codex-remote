@@ -85,6 +85,8 @@ function leave() {
   $('pairForm').hidden = false;
   endVoice(true);
   modal.close();
+  clearTimeout(current?.retryTimer);
+  clearTimeout(current?.openTimer);
   current?.abort.abort();
   current?.observer?.disconnect();
   clearImages();
@@ -294,8 +296,12 @@ function revoked(s, error) {
 let railState;
 function renderRail(s) {
   const filter = $('search').value.trim().toLowerCase();
+  const drafts = new Set();
+  for (const [id, d] of s.drafts) {
+    if (id && id !== s.id && (d.text.trim() || d.files.length || d.skill)) drafts.add(id);
+  }
   const key = JSON.stringify([
-    s.id, s.online, filter,
+    s.id, s.online, filter, [...drafts],
     Array.from(s.meta, ([id, t]) => [id, waiting(t), isWorking(t)]),
   ]);
   const rail = $('threads');
@@ -311,6 +317,7 @@ function renderRail(s) {
     const meta = s.meta.get(row.id);
     const label = waiting(meta) ? '◆ ' : isWorking(meta) ? '● ' : '';
     const button = btn(label + row.name, () => choose(s, row), s.id === row.id ? 'selected' : '');
+    if (drafts.has(row.id)) button.prepend(el('span', '草稿 ', 'draft-label'));
     button.title = row.name;
     list.append(button);
   }
@@ -325,6 +332,7 @@ function switchDraft(s, id) {
   modal.close();
   if (s.id) s.draft.text = draft.value;
   s.id = id;
+  s.lastSync = null;
   s.thread = null;
   s.controlKey = null;
   s.logKey = null;
@@ -392,7 +400,7 @@ async function background(s, epoch) {
       if (s.id === row.id || (s.cached.has(row.id) && s.cached.get(row.id) === row.updatedAt)) continue;
       try {
         const { thread } = await s.api('history?' + new URLSearchParams({ threadId: row.id }));
-        if (s === current && s.epoch === epoch && row.id !== s.id) {
+        if (s === current && s.epoch === epoch && row.id !== s.id && thread.id === row.id && s.rows.some(r => r.id === row.id)) {
           save(s, 'chat/' + row.id, historyOnly(thread));
           s.cached.set(row.id, row.updatedAt);
         }
@@ -405,26 +413,48 @@ async function background(s, epoch) {
     s.prefetching = false;
   }
 }
+function syncSignal(s) {
+  return AbortSignal.any([s.poll.signal, s.abort.signal, AbortSignal.timeout(40000)]);
+}
 async function catalog(s, alive) {
-  const result = await s.api('threads');
+  const result = await s.api('threads', { abort: syncSignal(s) });
   if (!alive()) return;
   s.create = result.canCreateThreads;
   const key = JSON.stringify(result.threads);
   if (s.catalogKey !== key) {
     s.catalogKey = key;
     s.rows = result.threads;
-    if (s.cached.size) {
-      const ids = new Set(s.rows.map((r) => r.id));
-      for (const id of s.cached.keys()) if (!ids.has(id)) s.cached.delete(id);
+    const ids = new Set(s.rows.map((r) => r.id));
+    const removed = s.id && !ids.has(s.id);
+    if (removed) {
+      switchDraft(s, '');
+      s.meta.clear();
+      clearImages();
+      s.online = false;
+      s.error = '此聊天已不在授权列表中';
+      render(s);
+      toast(s.error);
     }
-    save(s, 'catalog', s.rows);
+    for (const map of [s.cached, s.drafts, s.meta])
+      for (const id of map.keys()) if (id && !ids.has(id)) map.delete(id);
+    if (s.p.last && !ids.has(s.p.last)) {
+      delete s.p.last;
+      persist();
+    }
+    cache(s.p, 'catalog', 'catalog', s.rows).catch(() => toast('本机缓存更新失败'));
+    if (removed) {
+      synchronize(s);
+      return;
+    }
   }
   renderRail(s);
 }
-async function synchronize(s, openDesktopId) {
+async function synchronize(s, openDesktopId, failures = 0) {
+  clearTimeout(s.retryTimer);
+  s.retryTimer = null;
   const epoch = ++s.epoch;
   s.poll?.abort();
-  const poll = (s.poll = new AbortController());
+  s.poll = new AbortController();
   const alive = () => s === current && s.epoch === epoch;
   s.online = false;
   s.error = '连接中';
@@ -441,7 +471,7 @@ async function synchronize(s, openDesktopId) {
       loadCached(s, row);
       const selection = await s.api('select', {
         data: { threadId: row.id, ...(openDesktopId ? {openDesktop:true} : {}) },
-        abort: AbortSignal.any([poll.signal, s.abort.signal]),
+        abort: syncSignal(s),
       });
       if (!alive()) return;
       if (selection?.desktopError) toast(selection.desktopError);
@@ -457,16 +487,25 @@ async function synchronize(s, openDesktopId) {
     let previous,
       refresh = 0;
     while (alive()) {
-      const payload = await s.api('state?delta=1&window=1&stream=1' + (previous ? '&after=' + previous.version : ''), {
-        abort: AbortSignal.any([poll.signal, s.abort.signal]),
+      const options = s.id ? 'delta=1&window=1&stream=1&idle=1' : 'list=1';
+      const payload = await s.api('state?' + options + (previous ? '&after=' + previous.version : ''), {
+        abort: syncSignal(s),
       });
       if (!alive()) return;
       const state = mergeWindow(payload, previous);
       if (!state) {
+        if (!previous) throw Error('同步数据不完整');
+        s.online = false;
+        s.error = '正在重新获取聊天记录';
+        render(s);
         previous = null;
         continue;
       }
       if (s.p.deviceId && state.deviceId !== s.p.deviceId) throw Error('电脑标识已更改，请重新配对');
+      failures = 0;
+      s.lastSync = new Date();
+      const skipRender = state.sync === 'idle' && s.online && !s.thread?.openingDesktop &&
+        state.dictation === previous.dictation && state.macOffline === previous.macOffline;
       previous = state;
       s.online = true;
       s.version = state.desktopVersion;
@@ -477,59 +516,68 @@ async function synchronize(s, openDesktopId) {
         updates(s, false);
       }
       for (const address of Object.values(state.connectionAddresses || {})) rememberAddress(s.p, address);
-      updateMeta(s, state.threads);
-      const active = s.meta.get(s.id);
-      if (active && !active.metadataOnly) {
-        const historyChanged = s.thread?.turns !== active.turns;
-        s.thread = active;
-        if (active.windowLinked || active.ready || active.windowPermission) s.openingUntil = 0;
-        if (s.openingUntil > Date.now()) {
-          s.thread = {...active, windowBlocked:true, openingDesktop:true};
-          const until=s.openingUntil;
-          setTimeout(()=>{
-            if(alive() && s.openingUntil===until && s.thread?.openingDesktop){
-              s.openingUntil=0;
-              s.thread=active;
-              render(s);
-            }
-          },until-Date.now());
+      if (!skipRender) {
+        updateMeta(s, state.threads);
+        const active = s.meta.get(s.id);
+        if (active && !active.metadataOnly) {
+          const historyChanged = s.thread?.turns !== active.turns;
+          s.thread = active;
+          if (active.windowLinked || active.ready || active.windowPermission) s.openingUntil = 0;
+          if (s.openingUntil > Date.now()) {
+            s.thread = { ...active, windowBlocked: true, openingDesktop: true };
+            const until = s.openingUntil;
+            clearTimeout(s.openTimer);
+            s.openTimer = setTimeout(() => {
+              if (alive() && s.openingUntil === until && s.thread?.openingDesktop && s.online) {
+                s.openingUntil = 0;
+                s.thread = active;
+                render(s);
+              }
+            }, until - Date.now());
+          }
+          if (historyChanged && (active.turns.length || active.historyReady)) save(s, 'chat/' + s.id, historyOnly(active));
+        } else if (s.id) {
+          throw Error('聊天选择已变化');
         }
-        if (historyChanged && (active.turns.length || active.historyReady)) save(s, 'chat/' + s.id, historyOnly(active));
-      } else if (s.id) {
-        s.thread = s.thread && historyOnly(s.thread);
-        s.error = '选择已变化，请点刷新重新连接';
-        if (s.thread) s.thread.connectionNotice = s.error;
+        render(s);
       }
-      render(s);
       if (Date.now() > refresh) {
         if (refresh) await catalog(s, alive);
         if (!alive()) return;
         refresh = Date.now() + 30000;
         persist();
         background(s, epoch);
-        s.api('usage')
+        s.api('usage', { abort: syncSignal(s) })
           .then((data) => {
             if (alive()) {
               s.usage = data;
             }
           })
-          .catch(() => {});
+          .catch((error) => { if (alive()) revoked(s, error); });
       }
     }
   } catch (e) {
     if (!alive() || revoked(s, e)) return;
     s.online = false;
-    s.error = e.message;
+    s.error = e.name === 'TimeoutError' ? '连接超时' : e.message;
     s.meta.clear();
+    if (e.status !== 403 && e.status !== 404) {
+      const seconds = Math.min(30, 2 ** Math.min(failures, 5));
+      s.error += ' · ' + seconds + ' 秒后重试';
+      s.retryTimer = setTimeout(() => {
+        if (alive()) synchronize(s, undefined, failures + 1);
+      }, seconds * 1000);
+    }
     render(s);
-    if (e.status !== 403 && e.status !== 404)
-      setTimeout(() => {
-        if (alive()) synchronize(s);
-      }, 5000);
   }
 }
 $('search').oninput = () => renderRail(current);
 $('menu').onclick = $('shade').onclick = () => $('workspace').classList.toggle('open');
+function retryConnection() {
+  if (current?.retryTimer && !current.busy && !document.hidden) synchronize(current);
+}
+window.addEventListener('online', retryConnection);
+document.addEventListener('visibilitychange', retryConnection);
 $('sync').onclick = () => {
   toast('正在重新同步…');
   synchronize(current);
@@ -1194,7 +1242,7 @@ function send(queue = false) {
         s.api('attachments?' + new URLSearchParams({ threadId, id }), { method: 'DELETE' }).catch(() => {});
       throw e;
     }
-    if (current !== s) return;
+    if (current !== s || s.id !== threadId || s.draft !== d) return;
     d.files = [];
     delete d.skill;
     if (op === 'start') delete d.next;
@@ -1524,6 +1572,7 @@ async function commands(action) {
         status: () =>
           show('聊天状态').append(
             el('p', $('status').textContent),
+            el('p', s.lastSync ? '上次同步 ' + s.lastSync.toLocaleTimeString() : '等待首次同步'),
             el('p', $('hint').textContent),
             el('p', $('models').textContent)
           ),

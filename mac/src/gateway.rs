@@ -305,7 +305,7 @@ impl Gateway {
         if rows.len() >= 16 {
             return Err(err(409, "请先清理已授权设备"));
         }
-        let temporary = by_pin && input["remember"] != true;
+        let temporary = input["remember"] == false || (by_pin && input["remember"] != true);
         let token = random::<32>();
         let mut next = rows.clone();
         next.push(json!({"temporary":temporary,"name":input["name"].as_str().unwrap_or("网页控制端").chars().take(60).collect::<String>(),"createdAt":now(),"tokenHash":hash(token.as_bytes())}));
@@ -682,8 +682,7 @@ mod tests {
         tx.send(Some(Ok(json!({})))).unwrap();
         assert!(!r.retained());
     }
-    #[tokio::test]
-    async fn paired_web() {
+    fn fixture() -> (tempfile::TempDir, PathBuf, App) {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("fixture");
         fs::write(
@@ -716,6 +715,51 @@ done
             events: Default::default(),
             shutdown: Notify::new(),
         };
+        (root, bin, app)
+    }
+
+    // Loopback only. The Swift test consumes a one-time grant from a private,
+    // ignored directory. All commands go to the fixture, never a real chat.
+    #[tokio::test]
+    #[ignore = "requires the iOS Simulator, run scripts/verify-ios.sh"]
+    async fn ios_gateway() {
+        let (root, bin, app) = fixture();
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.local/ios-fixture");
+        identity::private(&folder).unwrap();
+        let grant = folder.join("pair.local.json");
+        let port = bind("127.0.0.1", 0)
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let password = identity::random::<16>();
+        access::Access::configure(root.path(), &json!({"action":"set","password":password}))
+            .await
+            .unwrap();
+        let mut r = Runtime::start(&app,json!({"host":"127.0.0.1","port":port,"webPort":0,"allowSelectedChats":true,"codexBinary":bin})).await.unwrap();
+        let mut data = r.gateway.pairing(true, json!({})).await;
+        data["password"] = json!(password);
+        save(&grant, &serde_json::to_vec(&data).unwrap()).unwrap();
+        let done = timeout(Duration::from_secs(150), async {
+            while grant.exists() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let _ = fs::remove_file(grant);
+        r.stop().await;
+        done.unwrap();
+        assert!(r.gateway.devices.lock().await.is_empty());
+        assert_eq!(
+            fs::read_to_string(bin.with_extension("sent")).unwrap(),
+            "sent\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn paired_web() {
+        let (_root, bin, app) = fixture();
         let p = bind("127.0.0.1", 0).await.unwrap();
         let port = p.local_addr().unwrap().port();
         drop(p);

@@ -88,7 +88,7 @@ export function visibleRows(turn) {
 }
 
 export function cache(profile, mode, id, value) {
-  if (!profile.remember || profile.cacheHistory === false) return Promise.resolve();
+  if (mode !== 'clear' && (!profile.remember || profile.cacheHistory === false)) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const request = indexedDB.open('codex-remote', 1);
     request.onupgradeneeded = () => request.result.createObjectStore('history');
@@ -99,6 +99,17 @@ export function cache(profile, mode, id, value) {
       const store = tx.objectStore('history'),
         prefix = profile.id + '/',
         key = prefix + id;
+      if (mode === 'catalog') {
+        const allowed = new Set(value.map((row) => prefix + 'chat/' + row.id));
+        const chats = prefix + 'chat/';
+        const cursor = store.openKeyCursor(IDBKeyRange.bound(chats, chats + '\uffff'));
+        cursor.onsuccess = () => {
+          const entry = cursor.result;
+          if (!entry) return;
+          if (!allowed.has(entry.key)) store.delete(entry.key);
+          entry.continue();
+        };
+      }
       const op =
         mode === 'read'
           ? store.get(key)
@@ -144,6 +155,16 @@ export async function loadScript(src) {
 // A delta is only applicable to the exact previous live window. Never fill
 // gaps from IndexedDB, which may belong to a much older runtime.
 export function mergeWindow(state, previous) {
+  if (!Array.isArray(state?.threads)) return null;
+  if (state.sync == null) return state;
+  if (!previous || !previous.deviceId || previous.deviceId !== state.deviceId ||
+      previous.version !== state.baseVersion || !Number.isSafeInteger(state.version) ||
+      state.version <= previous.version) return null;
+  if (state.sync === 'idle') {
+    if (state.threads.length || previous.threads.length !== 1 || previous.threads[0].metadataOnly) return null;
+    return { ...state, threads: previous.threads };
+  }
+  if (state.threads.length !== 1) return null;
   if (state.sync === 'stream') {
     const patch = state.threads?.[0], prior = previous?.threads?.[0];
     if (!prior?.ready || !prior.streaming || prior.connectionMode !== 'appServer' ||
@@ -163,8 +184,7 @@ export function mergeWindow(state, previous) {
       windowBlocked: true, windowDraft: patch.windowDraft, recordedActivity: patch.recordedActivity,
       connectionNotice: patch.connectionNotice }] };
   }
-  if (state.sync !== 'delta') return state;
-  if (!previous || previous.version !== state.baseVersion) return null;
+  if (state.sync !== 'delta') return null;
   const threads = [];
   for (const row of state.threads) {
     if (row.metadataOnly) {
@@ -172,7 +192,11 @@ export function mergeWindow(state, previous) {
       continue;
     }
     const prior = previous.threads.find((t) => t.id === row.id && !t.metadataOnly);
-    const turns = new Map((prior?.turns || []).map((t) => [t.id, t]));
+    if (!prior || !Array.isArray(row.turns) || !Array.isArray(row.turnOrder)) return null;
+    const ids = new Set(row.turnOrder);
+    if (ids.size !== row.turnOrder.length || new Set(row.turns.map(t => t.id)).size !== row.turns.length ||
+        row.turns.some(t => !ids.has(t.id))) return null;
+    const turns = new Map((prior.turns || []).map((t) => [t.id, t]));
     for (const turn of row.turns) turns.set(turn.id, turn);
     if (!row.turnOrder?.every((id) => turns.has(id))) return null;
     const same = prior && !row.turns?.length && prior.turns?.length === row.turnOrder.length &&

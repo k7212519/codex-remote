@@ -182,7 +182,7 @@ impl Worker {
         {
             return None;
         }
-        let base = std::mem::replace(&mut baseline.version, version);
+        let base = baseline.advance_partial(version);
         let text = feed.text();
         Some(json!({"sync":"stream","baseVersion":base,"threads":[{
             "id":selected,"activeTurnId":feed.turn,"streamReply":text

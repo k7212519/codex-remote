@@ -384,7 +384,8 @@ final class Settings:NSView {
             let date=result["expiresAt"] as? String ?? ""
             self.expiry=formatter.date(from:date) ?? ISO8601DateFormatter().date(from:date) ?? .distantPast
             if native{
-                var r=result;r.removeValue(forKey:"pin")
+                self.page=0
+                let r=result.filter { ["address","code","fingerprint","expiresAt"].contains($0.key) }
                 if let bytes=try? JSONSerialization.data(withJSONObject:r){self.nativeCode=String(decoding:bytes,as:UTF8.self)}
             }else{self.pin=result["pin"] as? String ?? "";self.page=0}
             self.tick()
@@ -764,6 +765,9 @@ final class Settings:NSView {
         }
         refresh.isEnabled = !readingQuota && !login && !waking && !accountRows.isEmpty
         content.append(row(add,refresh,NSView()))
+        if !accountRows.isEmpty {
+            content.append(hint("「立即唤醒」会用该账号发送一次模型请求，可能消耗额度。"))
+        }
         if let warning { content.append(hint(warning)) }
         if login {
             content.append(hint("请在浏览器选择账号。也可以复制链接至无痕窗口登录，请勿分享链接。"))
@@ -804,12 +808,21 @@ final class Settings:NSView {
                 let loginAgain = ActionButton("重新登录…") { [weak self] in self?.accounts("login") }
                 loginAgain.isEnabled = !login && !waking
                 header.addArrangedSubview(loginAgain)
-            } else if !active || replace {
-                let use = ActionButton(replace ? "应用新登录" : "切换") { [weak self] in
-                    self?.confirmSwitch(id,name)
+            } else {
+                let running = accountData["running"] as? String == id
+                let wake = ActionButton(running ? "正在唤醒…" : queued.contains(id) ? "等待唤醒" : "立即唤醒") { [weak self] in
+                    self?.accounts("wake",["id":id])
                 }
-                use.isEnabled = !login && !waking && warning == nil
-                header.addArrangedSubview(use)
+                wake.isEnabled = !login && !waking
+                wake.setAccessibilityLabel("\(wake.title) \(name)")
+                header.addArrangedSubview(wake)
+                if !active || replace {
+                    let use = ActionButton(replace ? "应用新登录" : "切换") { [weak self] in
+                        self?.confirmSwitch(id,name)
+                    }
+                    use.isEnabled = !login && !waking && warning == nil
+                    header.addArrangedSubview(use)
+                }
             }
             if !active {
                 let remove = ActionButton("移除") { [weak self] in
@@ -848,19 +861,27 @@ final class Settings:NSView {
             content = accountViews()
         case 0:
             if running,let address=gateway["webAddress"] as? String{
-                var intro:[NSView]=[heading("连接手机"),hint("用手机相机扫描二维码，\n在浏览器中输入一次性配对码。")]
+                let native = !nativeCode.isEmpty
+                var intro:[NSView]=[heading(native ? "连接 iOS 客户端":"连接手机"),hint(native ? "在 Codex Remote 中扫码。\n请勿分享此一次性二维码。":"用手机相机扫码打开网页，\n或为 iOS 客户端生成专用码。")]
+                if native {
+                    if let value=gateway["fingerprint"] as? String {
+                        intro.append(label("指纹  \(value.prefix(8))…\(value.suffix(8))",12,.medium))
+                    }
+                    intro.append(timerText)
+                }
                 if !pin.isEmpty{
                     let code=label(pin,25,.bold,.systemBlue)
                     code.font = .monospacedDigitSystemFont(ofSize:25,weight:.bold)
                     code.isSelectable=true
                     intro += [code,timerText]
                 }
-                intro.append(row(ActionButton("生成配对码",primary:true){[weak self] in self?.pair()},NSView()))
-                let pad=box([qr(address,144)],10)
+                intro.append(row(ActionButton(native ? "切换到网页配对":"生成配对码",primary:!native){[weak self] in self?.pair()},NSView()))
+                intro.append(row(ActionButton(native ? "刷新 iOS 配对码":"生成 iOS 配对码"){[weak self] in self?.pair(native:true)},NSView()))
+                let pad=box([qr(native ? nativeCode:address,native ? 202:144)],10)
                 pad.layer?.backgroundColor=NSColor.white.cgColor
                 let info=box(intro,0)
                 let pair=box([row(info,pad)],21)
-                info.widthAnchor.constraint(equalTo:pair.widthAnchor,constant: -216).isActive=true
+                info.widthAnchor.constraint(equalTo:pair.widthAnchor,constant: native ? -274 : -216).isActive=true
                 pair.layer?.backgroundColor=NSColor.systemBlue.withAlphaComponent(0.13).cgColor
                 let url=label(address,13,.medium)
                 url.isSelectable=true
@@ -906,7 +927,6 @@ final class Settings:NSView {
                 rows += [field("port","网关端口",String(c["port"] as? Int ?? 9443)),field("name","电脑名称",c["name"] as? String ?? "Mac"),field("binary","Codex 路径",c["codexBinary"] as? String ?? "","自动检测"),all]
                 if all.state == .off {rows.append(field("ids","授权聊天 ID",(c["threads"] as? [Object] ?? []).compactMap{$0["id"] as? String}.joined(separator:" "),"用空格分隔"))}
                 if running{rows.append(row(ActionButton("显示原生客户端配对码"){[weak self] in self?.pair(native:true)},NSView()))}
-                if !nativeCode.isEmpty{rows.append(row(qr(nativeCode,224),timerText))}
             }
             rows.append(hint("启动时会尝试恢复上次使用的地址。HTTP 会明文传输数据，请仅在可信的私人网络中使用。"))
             rows.append(row(ActionButton(running ? "应用设置并生成新码":"启用局域网访问",primary:true){[weak self] in self?.apply()},NSView()))

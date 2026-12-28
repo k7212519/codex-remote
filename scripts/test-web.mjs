@@ -22,9 +22,9 @@ test('a linked window uses the Mac model and protects the desktop draft', () => 
 
 test('delta keeps unchanged rows, removes old ones and rejects version gaps', () => {
   const turns = [{ id: 'a' }, { id: 'b' }];
-  const previous = { version: 1, threads: [{ id: 'chat', turns }] };
+  const previous = { deviceId: 'mac', version: 1, threads: [{ id: 'chat', turns }] };
   const patch = (baseVersion, turnOrder, turns = []) => ({
-    sync: 'delta', baseVersion, threads: [{ id: 'chat', turns, turnOrder }],
+    sync: 'delta', deviceId: 'mac', version: 2, baseVersion, threads: [{ id: 'chat', turns, turnOrder }],
   });
   assert.equal(mergeWindow(patch(0, ['a']), previous), null);
   assert.equal(mergeWindow(patch(1, ['missing']), previous), null);
@@ -62,7 +62,7 @@ test('live window updates preserve history and never elevate an AX session', () 
   assert.equal(mergeWindow(patch, merged), null);
   assert.equal(mergeWindow({ ...patch, deviceId: 'other' }, base), null);
   assert.equal(mergeWindow(patch, { ...base, threads: [{...row, id:'other'}] }), null);
-  const done = mergeWindow({ sync:'delta', baseVersion:41, version:42, threads:[
+  const done = mergeWindow({ sync:'delta', deviceId:'mac', baseVersion:41, version:42, threads:[
     { id:'chat', turns:[{id:'turn',status:'completed'}], turnOrder:['turn'] }
   ]}, merged);
   assert.equal(done.threads[0].windowReply, undefined);
@@ -101,4 +101,20 @@ test('protocol previews are scoped to a device, session baseline and active turn
   for (const changes of [{deviceId:'b'}, {baseVersion:2}, {threads:[{...row,id:'b'}]},
     {threads:[{...row,activeTurnId:'next'}]}]) assert.equal(mergeWindow({...patch,...changes},before),null);
   assert.equal(mergeWindow(patch,{...before,threads:[historyOnly(thread)]}),null);
+});
+
+test('idle reuses only the acknowledged live snapshot and rejects malformed patches', () => {
+  const prior = { deviceId: 'mac', version: 1, threads: [{ id: 'chat', turns: [{ id: 'a' }] }] };
+  const idle = { deviceId: 'mac', version: 2, baseVersion: 1, sync: 'idle', threads: [] };
+  const next = mergeWindow(idle, prior);
+  assert.equal(next.threads, prior.threads);
+  assert.equal(next.version, 2);
+  assert.equal(mergeWindow(idle, next), null);
+  for (const bad of [{deviceId:'other'}, {sync:'unknown'}, {version:1}, {threads:prior.threads}])
+    assert.equal(mergeWindow({...idle,...bad}, prior), null);
+  const patch = { id: 'chat', turns: [], turnOrder: ['a'] };
+  for (const bad of [{id:'other'}, {turnOrder:['a','a']}, {turns:[{id:'b'}]},
+    {turns:[{id:'a'},{id:'a'}]}, {turns:null}])
+    assert.equal(mergeWindow({...idle, sync:'delta', threads:[{...patch,...bad}]}, prior), null);
+  assert.equal(mergeWindow({...idle, sync:'delta', deviceId:'other', threads:[patch]}, prior), null);
 });

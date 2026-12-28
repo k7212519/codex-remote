@@ -19,3 +19,11 @@ build/
 *.dmg
 *.zip
 *.dSYM/
+
+# Xcode local state and signing
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.mobileprovision
+*.xcarchive/
+*.xcresult/

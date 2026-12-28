@@ -157,7 +157,7 @@ impl Worker {
         let mut update = json!({"id":selected});
         apply(&mut update, &frame);
         link.frame = frame;
-        let base = std::mem::replace(&mut baseline.version, version);
+        let base = baseline.advance_partial(version);
         Some(json!({"sync":"window","baseVersion":base,"threads":[update]}))
     }
     pub async fn watching_window(&self, session: &str) -> bool {

@@ -304,6 +304,19 @@ done
         fs::read_to_string(&calls).unwrap(),
         "one\ntwo\none\ntwo\none\ntwo\n"
     );
+    // Wake one saved account without switching the desktop or modifying its schedule.
+    let single = m.accounts(json!({"action":"wake","id":one}));
+    assert_eq!(single["running"], one);
+    assert_eq!(single["queued"], json!([]));
+    assert_eq!(m.idle()["tasks"], recovered["tasks"]);
+    assert_eq!(
+        fs::read_to_string(&desktop).unwrap(),
+        auth("two").to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "one\ntwo\none\ntwo\none\ntwo\none\n"
+    );
     m.accounts(json!({"action":"switch","id":one}));
     let removed = m.accounts(json!({"action":"remove","id":two}));
     assert_eq!(removed["tasks"][0]["ids"], json!([one]));
@@ -320,7 +333,7 @@ done
         fs::read_to_string(&desktop).unwrap(),
         auth("one").to_string()
     );
-    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 6);
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 7);
     assert_eq!(fs::read_dir(&credentials).unwrap().count(), 0);
     m.stop();
 }

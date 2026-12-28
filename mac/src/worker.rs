@@ -47,6 +47,22 @@ struct Session {
     window: Option<window::Link>,
     feed: Option<stream::Feed>,
 }
+impl Session {
+    fn accepts_read(&self, selected: &str, revision: u64, version: u64) -> bool {
+        self.selected == selected
+            && self.revision == revision
+            && self
+                .baseline
+                .as_ref()
+                .is_none_or(|base| base.version < version)
+    }
+}
+struct StateRead {
+    row: Value,
+    turns: Vec<Value>,
+    link: Option<window::Link>,
+    feed: Option<stream::Feed>,
+}
 pub struct Worker {
     bin: PathBuf,
     config: Value,
@@ -165,7 +181,7 @@ impl Worker {
         }
         Some(json!({"title":title,"anchors":[text]}))
     }
-    async fn state(&self, s: &str, id: &str) -> Api<Value> {
+    async fn state(&self, s: &str, id: &str) -> Api<StateRead> {
         let m = self.meta(id).await?;
         let mut turns = self.history(id).await?;
         let mut link = None;
@@ -310,17 +326,12 @@ impl Worker {
                 })
                 .collect::<Vec<_>>()
         );
-        v["turns"] = Value::Array(turns);
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .get_mut(s)
-            .filter(|r| r.selected == id)
-            .ok_or_else(stale)?;
-        session.route = Route::from_state(&v);
-        session.window = link;
-        session.feed = feed;
-        session.checked = Some(std::time::Instant::now());
-        Ok(v)
+        Ok(StateRead {
+            row: v,
+            turns,
+            link,
+            feed,
+        })
     }
     async fn skills(&self, id: &str, cwd: &Value) -> Api<Vec<Value>> {
         let r = self
@@ -483,35 +494,63 @@ impl Worker {
                 )
             }
             "state" => {
-                let selected = self
+                if q["list"] == "1" {
+                    return Ok(json!({"threads":[]}));
+                }
+                let Some((selected, revision)) = self
                     .sessions
                     .lock()
                     .await
                     .get(s)
-                    .map(|r| r.selected.clone())
-                    .unwrap_or_default();
-                if selected.is_empty() {
+                    .filter(|r| !r.selected.is_empty())
+                    .map(|r| (r.selected.clone(), r.revision))
+                else {
                     return Ok(json!({"threads":[]}));
-                }
-                let mut row = self.state(s, &selected).await?;
+                };
+                let StateRead {
+                    mut row,
+                    mut turns,
+                    link,
+                    feed,
+                } = self.state(s, &selected).await?;
+                let version = a["version"].as_u64().unwrap_or(0);
+                let baseline = (q["delta"] == "1").then(|| {
+                    let mut base = delta::Baseline::build(version, &turns);
+                    if q["idle"] == "1" {
+                        base.track(&row, &turns);
+                    }
+                    base
+                });
+                // Commit controls and history together. Re-selecting A after B
+                // must not allow a delayed read from the first A to win.
+                let mut sessions = self.sessions.lock().await;
+                let current = sessions
+                    .get_mut(s)
+                    .filter(|r| r.accepts_read(&selected, revision, version))
+                    .ok_or_else(stale)?;
+                current.route = Route::from_state(&row);
+                current.window = link;
+                current.feed = feed;
+                current.checked = Some(std::time::Instant::now());
                 let mut response = json!({});
-                if q["delta"] == "1" {
-                    let turns = row["turns"].as_array_mut().ok_or_else(stale)?;
-                    let baseline =
-                        delta::Baseline::build(a["version"].as_u64().unwrap_or(0), turns);
-                    let patch = {
-                        let mut sessions = self.sessions.lock().await;
-                        let current = sessions
-                            .get_mut(s)
-                            .filter(|r| r.selected == selected)
-                            .ok_or_else(stale)?;
-                        baseline.update(&mut current.baseline, &q["after"], turns)
-                    };
-                    if let Some((base, order)) = patch {
+                if let Some(base) = baseline {
+                    if base.unchanged(current.baseline.as_ref(), &q["after"]) {
+                        let previous = current.baseline.replace(base).expect("matched baseline");
+                        return Ok(
+                            json!({"sync":"idle","baseVersion":previous.version,"threads":[]}),
+                        );
+                    }
+                    if let Some((base, order)) =
+                        base.update(&mut current.baseline, &q["after"], &mut turns)
+                    {
                         row["turnOrder"] = order;
                         response = json!({"sync":"delta","baseVersion":base});
                     }
+                } else {
+                    current.baseline = None;
                 }
+                drop(sessions);
+                row["turns"] = Value::Array(turns);
                 response["threads"] = Value::Array(vec![row]);
                 Ok(response)
             }
@@ -942,6 +981,19 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_out_of_order_reads_even_when_reselecting_same_chat() {
+        let session = Session {
+            selected: "a".into(),
+            revision: 3,
+            baseline: Some(delta::Baseline::build(8, &[])),
+            ..Default::default()
+        };
+        assert!(!session.accepts_read("a", 1, 9));
+        assert!(!session.accepts_read("b", 3, 9));
+        assert!(!session.accepts_read("a", 3, 7));
+        assert!(session.accepts_read("a", 3, 9));
+    }
     #[tokio::test]
     async fn isolation() {
         let w = Worker::new(&json!({"allowSelectedChats":false,"threads":[{"id":"t"}]}));

@@ -3,6 +3,7 @@ import AppKit
 typealias Object = [String:Any]
 final class Menu {
     var switches = [String]()
+    var wakes = [String]()
     var restarts = 0
     func restartDesktopAfterSwitch() { restarts += 1 }
     let accounts:[Object] = [
@@ -32,6 +33,12 @@ final class Menu {
                 var rows = accounts
                 for i in rows.indices { rows[i]["active"] = rows[i]["id"] as? String == id }
                 completion(["rows":rows,"tasks":tasks])
+            } else if input["action"] as? String == "wake" {
+                let id = input["id"] as! String
+                precondition(input.count == 2)
+                wakes.append(id)
+                accountState = ["running":id]
+                completion(["rows":accounts,"tasks":tasks,"running":id])
             } else if input["action"] as? String == "quota" {
                 let id = input["id"] as! String
                 reads.append(id)
@@ -110,6 +117,9 @@ final class Menu {
             button!.performClick(nil)
             panel.layoutSubtreeIfNeeded()
         }
+        func wakeButtons() -> [NSButton] {
+            views(panel).compactMap { $0 as? NSButton }.filter { $0.title.contains("唤醒") }
+        }
         func checkHover(_ control:NSControl) {
             let overlay = control.subviews.first{$0.identifier?.rawValue == "buttonHover"}!
             precondition(overlay.frame == control.bounds && overlay.bounds.width > 0)
@@ -137,6 +147,7 @@ final class Menu {
         click("▸ 高级设置")
         click("启用局域网访问")
         click("生成配对码")
+        click("生成 iOS 配对码")
         click("配对设备")
         click("撤销")
         click("访问密码")
@@ -195,10 +206,23 @@ final class Menu {
                     let quotaLabels = labels.filter{$0.stringValue.hasSuffix("后重置") || $0.stringValue.hasSuffix("额度")}
                     precondition(quotaLabels.count == 8)
                     precondition(quotaLabels.allSatisfy{$0.frame.width >= $0.intrinsicContentSize.width})
-                    precondition(!views(panel).compactMap{$0 as? NSButton}.contains{$0.title.contains("唤醒")})
+                    let wake = wakeButtons()
+                    precondition(wake.count == 2)
+                    for button in wake {
+                        let rect = button.convert(button.bounds,to:scroll.documentView)
+                        precondition(button.title == "立即唤醒" && button.isEnabled)
+                        precondition(rect.minX >= 0 && rect.maxX <= scroll.contentSize.width && rect.width >= button.intrinsicContentSize.width)
+                    }
                     let bars = views(panel).compactMap{$0 as? NSProgressIndicator}
                     precondition(bars.map{$0.doubleValue} == [82,46,12,46])
                     precondition(bars.allSatisfy{$0.frame.width > 60})
+                    let index = size.width == 690 ? 1 : 0
+                    wake[index].performClick(nil)
+                    precondition(menu.wakes.last == menu.accounts[index]["id"] as? String)
+                    precondition(wakeButtons()[index].title == "正在唤醒…")
+                    precondition(wakeButtons().allSatisfy { !$0.isEnabled })
+                    menu.accountState = [:]
+                    panel.refresh()
                     tab(1)
                     checkButtons(["添加唤醒任务…","立即唤醒…","编辑…","删除","暂停","恢复"])
                     let text = views(panel).compactMap{($0 as? NSTextField)?.stringValue}
@@ -212,6 +236,7 @@ final class Menu {
             }
         }
         precondition(menu.reads == ["mock","other"])
+        precondition(menu.wakes == ["other","mock"] && menu.switches.isEmpty && menu.restarts == 0)
         precondition(Settings.resetText(5400) == "1 小时 30 分后重置")
         precondition(Settings.resetText(90000) == "1 天 1 小时后重置")
         precondition(Settings.resetText(0) == "已到重置时间")
@@ -237,13 +262,16 @@ final class Menu {
         precondition(WakeEditor([:]).value() is NSNull)
         click("远程连接")
         click("停止服务")
-        precondition(menu.routes==["pairing","pairing","revoke","web-tls","stop"])
+        precondition(menu.routes==["pairing","pairing","pairing","revoke","web-tls","stop"])
         for state:Object in [["loggingIn":true],["queued":["other"]],["warning":"无法读取默认登录"]] {
             menu.accountState = state
             panel.menuWillOpen(status)
             let button = status.items[1].view!.subviews.compactMap { $0 as? NSButton }.first!
             precondition(!button.isEnabled)
             panel.menuDidClose(status)
+            panel.go(5)
+            if state["warning"] == nil { precondition(wakeButtons().allSatisfy { !$0.isEnabled }) }
+            if state["queued"] != nil { precondition(wakeButtons()[1].title == "等待唤醒") }
         }
         var missing = menu.accounts
         missing[1]["needsLogin"] = true
@@ -254,6 +282,7 @@ final class Menu {
         panel.menuDidClose(status)
         panel.go(5)
         precondition(views(panel).compactMap { $0 as? NSButton }.contains { $0.title == "重新登录…" })
+        precondition(wakeButtons().count == 1)
         menu.accountState = [:]
         panel.menuWillOpen(status)
         let quickSwitch = status.items[1].view!.subviews.compactMap { $0 as? NSButton }.first!

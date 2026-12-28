@@ -874,6 +874,11 @@ nav button {
   padding: 8px 12px;
   margin: 1px 0;
 }
+nav .draft-label {
+  color: var(--accent);
+  font-size: 0.85em;
+  font-weight: 600;
+}
 nav small {
   letter-spacing: 0.2px;
   margin: 15px 10px 5px;
