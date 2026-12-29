@@ -206,7 +206,7 @@ final class Settings:NSView {
     private let hosts=NSPopUpButton()
     private var hostValues=[String]()
     private var page=0, busy=false, fetching=false, advanced=false
-    private var status=Object(), expiry=Date.distantPast,pin="",nativeCode=""
+    private var status=Object(), expiry=Date.distantPast,pin=""
     private var gateway:Object{status["gateway"] as? Object ?? [:]}
     private var running:Bool{gateway["running"] as? Bool == true}
     private var password:Bool{status["passwordEnabled"] as? Bool == true}
@@ -342,12 +342,13 @@ final class Settings:NSView {
             let first=self.status.isEmpty
             let changed=self.running != ((data["gateway"] as? Object)?["running"] as? Bool == true)
             let next=data["gateway"] as? Object ?? [:]
-            let redraw=next["webAddress"] as? String != self.gateway["webAddress"] as? String
+            let redraw=next["pairingURL"] as? String != self.gateway["pairingURL"] as? String
+                || next["webAddress"] as? String != self.gateway["webAddress"] as? String
                 || (self.page == 1 && (self.devices(next) != self.devices(self.gateway) || self.desktopState(next) != self.desktopState(self.gateway)))
-                || (next["pinAvailable"] as? Bool != true && (!self.pin.isEmpty || !self.nativeCode.isEmpty))
+                || (next["pinAvailable"] as? Bool != true && !self.pin.isEmpty)
             self.status=data
             if first || reset {self.fields.removeAll();self.configure()}
-            if !self.running || self.gateway["pinAvailable"] as? Bool != true {self.pin="";self.nativeCode=""}
+            if !self.running || self.gateway["pinAvailable"] as? Bool != true {self.pin=""}
             if first || reset || changed || redraw {self.render()}
         }
     }
@@ -358,7 +359,7 @@ final class Settings:NSView {
             guard let self else{return}
             self.busy=false
             if let error=reply["error"] as? String {self.notice.stringValue=error;return}
-            self.pin="";self.nativeCode=""
+            self.pin=""
             done?(reply)
             self.refresh(true)
         }
@@ -371,10 +372,10 @@ final class Settings:NSView {
             }
         }
         let seconds=Int(ceil(expiry.timeIntervalSinceNow))
-        if seconds<=0 && (!pin.isEmpty || !nativeCode.isEmpty){pin="";nativeCode="";render()}
+        if seconds<=0 && !pin.isEmpty{pin="";render()}
         timerText.stringValue=seconds>0 ? "有效期剩余 \(seconds) 秒" : ""
     }
-    private func pair(_ config:Object?=nil,native:Bool=false){
+    private func pair(_ config:Object?=nil){
         var body:Object=["mode":"existing","rotate":true,"apply":config != nil]
         body["config"]=config
         submit("pairing",body){[weak self] result in
@@ -383,11 +384,8 @@ final class Settings:NSView {
             formatter.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
             let date=result["expiresAt"] as? String ?? ""
             self.expiry=formatter.date(from:date) ?? ISO8601DateFormatter().date(from:date) ?? .distantPast
-            if native{
-                self.page=0
-                let r=result.filter { ["address","code","fingerprint","expiresAt"].contains($0.key) }
-                if let bytes=try? JSONSerialization.data(withJSONObject:r){self.nativeCode=String(decoding:bytes,as:UTF8.self)}
-            }else{self.pin=result["pin"] as? String ?? "";self.page=0}
+            self.pin=result["pin"] as? String ?? ""
+            self.page=0
             self.tick()
         }
     }
@@ -526,7 +524,7 @@ final class Settings:NSView {
     private weak var openAccountMenu: NSMenu?
     private var menuTimer: Timer?
     private var menuQuotas = [String:[MenuQuotaView]]()
-    // The menu and saved accounts tab share one serial quota reader.
+    // The menu and saved accounts tab share one batch of concurrent quota reads.
     // Keep results out of the saved index and the shared gateway status.
     private var quotas = [String:Object]()
     private var quotaDue = [String:Date]()
@@ -539,13 +537,21 @@ final class Settings:NSView {
               accountRequest == nil, !readingQuota, let owner else { return }
         func due(_ id:String) -> Date { quotaDue[id] ?? .distantPast }
         let ids = accountRows.filter { $0["needsLogin"] as? Bool != true }.compactMap { $0["id"] as? String }
-        guard let id = ids.min(by:{ due($0) < due($1) }), due(id) <= Date() else { return }
+        let now = Date()
+        let batch = Array(ids.filter { due($0) <= now }.sorted { due($0) < due($1) }.prefix(6))
+        guard !batch.isEmpty else { return }
         readingQuota = true
-        owner.call("accounts",["action":"quota","id":id]) { [weak self] data in
+        owner.call("accounts",["action":"quota","ids":batch]) { [weak self] reply in
             guard let self else { return }
             self.readingQuota = false
-            if self.accountRows.contains(where: { $0["id"] as? String == id }) {
-                self.quotas[id] = data
+            for id in batch where self.accountRows.contains(where: { $0["id"] as? String == id }) {
+                let data = reply[id] as? Object ?? ["error":reply["error"] ?? "额度查询失败"]
+                if let error = data["error"], var cached = self.quotas[id] {
+                    cached["error"] = error
+                    self.quotas[id] = cached
+                } else {
+                    self.quotas[id] = data
+                }
                 let now = Date()
                 var due = now.addingTimeInterval(data["error"] == nil ? 300 : 60)
                 for key in ["fiveHour","weekly"] {
@@ -555,8 +561,8 @@ final class Settings:NSView {
                     }
                 }
                 self.quotaDue[id] = due
+                self.updateMenuQuota(id)
             }
-            self.updateMenuQuota(id)
             self.loadQuotas()
             if self.page == 5 && !self.showingTasks {
                 self.render()
@@ -598,6 +604,9 @@ final class Settings:NSView {
             reset.stringValue = data == nil ? "等待读取" : data?["error"] != nil ? "读取失败" : "暂无数据"
             reset.toolTip = data?["error"] as? String
             return row(name,NSView(),percent,reset)
+        } else if let error = data?["error"] as? String {
+            reset.stringValue = "刷新失败，显示缓存"
+            reset.toolTip = error
         } else if let seconds = window?["resetsAt"] as? Double {
             let date = Date(timeIntervalSince1970:seconds)
             reset.stringValue = Self.resetText(date.timeIntervalSinceNow)
@@ -818,7 +827,11 @@ final class Settings:NSView {
                 header.addArrangedSubview(wake)
                 if !active || replace {
                     let use = ActionButton(replace ? "应用新登录" : "切换") { [weak self] in
-                        self?.confirmSwitch(id,name)
+                        if replace {
+                            self?.confirmSwitch(id,name)
+                        } else {
+                            self?.accounts("switch",["id":id])
+                        }
                     }
                     use.isEnabled = !login && !waking && warning == nil
                     header.addArrangedSubview(use)
@@ -861,13 +874,12 @@ final class Settings:NSView {
             content = accountViews()
         case 0:
             if running,let address=gateway["webAddress"] as? String{
-                let native = !nativeCode.isEmpty
-                var intro:[NSView]=[heading(native ? "连接 iOS 客户端":"连接手机"),hint(native ? "在 Codex Remote 中扫码。\n请勿分享此一次性二维码。":"用手机相机扫码打开网页，\n或为 iOS 客户端生成专用码。")]
-                if native {
-                    if let value=gateway["fingerprint"] as? String {
-                        intro.append(label("指纹  \(value.prefix(8))…\(value.suffix(8))",12,.medium))
-                    }
-                    intro.append(timerText)
+                let link = gateway["pairingURL"] as? String ?? address
+                var intro:[NSView]=[heading("连接手机"),hint("用手机相机或 iOS 客户端扫码，\n再输入八位配对码。")]
+                if let value=gateway["fingerprint"] as? String {
+                    let fingerprint = label("指纹  \(value.prefix(8))…\(value.suffix(8))",12,.medium)
+                    fingerprint.toolTip = value
+                    intro.append(fingerprint)
                 }
                 if !pin.isEmpty{
                     let code=label(pin,25,.bold,.systemBlue)
@@ -875,18 +887,18 @@ final class Settings:NSView {
                     code.isSelectable=true
                     intro += [code,timerText]
                 }
-                intro.append(row(ActionButton(native ? "切换到网页配对":"生成配对码",primary:!native){[weak self] in self?.pair()},NSView()))
-                intro.append(row(ActionButton(native ? "刷新 iOS 配对码":"生成 iOS 配对码"){[weak self] in self?.pair(native:true)},NSView()))
-                let pad=box([qr(native ? nativeCode:address,native ? 202:144)],10)
+                intro.append(row(ActionButton("生成配对码",primary:true){[weak self] in self?.pair()},NSView()))
+                let pad=box([qr(link,164)],10)
                 pad.layer?.backgroundColor=NSColor.white.cgColor
                 let info=box(intro,0)
                 let pair=box([row(info,pad)],21)
-                info.widthAnchor.constraint(equalTo:pair.widthAnchor,constant: native ? -274 : -216).isActive=true
+                info.widthAnchor.constraint(equalTo:pair.widthAnchor,constant: -236).isActive=true
                 pair.layer?.backgroundColor=NSColor.systemBlue.withAlphaComponent(0.13).cgColor
                 let url=label(address,13,.medium)
                 url.isSelectable=true
                 content=[pair,heading("连接信息"),box([
                     row(label("网页地址"),NSView(),url,ActionButton("复制"){NSPasteboard.general.clearContents();NSPasteboard.general.setString(address,forType:.string)}),
+                    row(label("配对链接"),NSView(),ActionButton("复制链接"){NSPasteboard.general.clearContents();NSPasteboard.general.setString(link,forType:.string)}),
                     row(label("访问密码"),NSView(),ActionButton(password ? "已开启  ›":"未开启  ›"){[weak self] in self?.go(3)}),
                     row(label("网页协议"),NSView(),ActionButton(useTLS ? "HTTPS  ›":"HTTP  ›"){[weak self] in self?.go(4)})]),
                     row(hint("关闭窗口后，服务仍在菜单栏运行。"),NSView(),ActionButton("停止服务"){[weak self] in self?.submit("stop",[:])})]
@@ -926,7 +938,6 @@ final class Settings:NSView {
             if advanced{
                 rows += [field("port","网关端口",String(c["port"] as? Int ?? 9443)),field("name","电脑名称",c["name"] as? String ?? "Mac"),field("binary","Codex 路径",c["codexBinary"] as? String ?? "","自动检测"),all]
                 if all.state == .off {rows.append(field("ids","授权聊天 ID",(c["threads"] as? [Object] ?? []).compactMap{$0["id"] as? String}.joined(separator:" "),"用空格分隔"))}
-                if running{rows.append(row(ActionButton("显示原生客户端配对码"){[weak self] in self?.pair(native:true)},NSView()))}
             }
             rows.append(hint("启动时会尝试恢复上次使用的地址。HTTP 会明文传输数据，请仅在可信的私人网络中使用。"))
             rows.append(row(ActionButton(running ? "应用设置并生成新码":"启用局域网访问",primary:true){[weak self] in self?.apply()},NSView()))
@@ -1137,7 +1148,11 @@ private final class MenuQuotaView: NSView {
         let value = quota?["remainingPercent"] as? Double
         resetAt = (quota?["resetsAt"] as? Double).map { Date(timeIntervalSince1970:$0.rounded()) }
         reset.toolTip = resetAt.map { DateFormatter.localizedString(from:$0,dateStyle:.medium,timeStyle:.short) }
-        if resetAt == nil {
+        if value != nil, let error = data?["error"] as? String {
+            resetAt = nil
+            reset.stringValue = "刷新失败 · 缓存"
+            reset.toolTip = error
+        } else if resetAt == nil {
             reset.stringValue = data == nil ? "等待读取" : data?["error"] != nil ? "读取失败" : "重置时间未知"
         }
         updateCountdown()
@@ -1169,6 +1184,8 @@ extension Settings: NSMenuDelegate {
         }
         menuTimer = timer
         RunLoop.main.add(timer,forMode:.common)
+        // Show cached values immediately, but refresh even within the five-minute interval.
+        quotaDue.removeAll()
         populateAccountMenu(refreshing:true)
         accounts()
     }

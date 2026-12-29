@@ -66,6 +66,7 @@ struct Welcome: View {
     @State private var busy = false
     @State private var raw = ""
     @State private var photo: PhotosPickerItem?
+    @State private var pin = ""
     @State private var candidate: PairCode?
     @State private var imported = ""
     @State private var removing: Computer?
@@ -79,7 +80,7 @@ struct Welcome: View {
                             LinkArt()
                             VStack(spacing: 12) {
                                 Text("连接你的 Mac").font(.largeTitle.bold())
-                                Text("在同一网络下，打开 Mac 端的「远程连接」，点按「生成 iOS 配对码」。")
+                                Text("在同一网络下，打开 Mac 端的「远程连接」，点按「生成配对码」。")
                                     .foregroundStyle(.secondary).lineSpacing(4).fixedSize(
                                         horizontal: false, vertical: true)
                             }.multilineTextAlignment(.center)
@@ -160,7 +161,7 @@ struct Welcome: View {
             .sheet(isPresented: $paste, onDismiss: finishImport) {
                 NavigationStack {
                     Form {
-                        Section("原生配对信息") {
+                        Section("配对链接") {
                             TextEditor(text: $raw).frame(minHeight: 140).autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
                         }
@@ -184,7 +185,7 @@ struct Welcome: View {
                         imported = value
                         scan = false
                     }.ignoresSafeArea(edges: .bottom)
-                        .navigationTitle("扫描 Mac 上的 iOS 配对码").navigationBarTitleDisplayMode(.inline)
+                        .navigationTitle("扫描 Mac 上的二维码").navigationBarTitleDisplayMode(.inline)
                         .toolbar { Button("取消") { scan = false } }
                 }
             }
@@ -208,6 +209,9 @@ struct Welcome: View {
                 "配对此 Mac？", isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } }),
                 presenting: candidate
             ) { code in
+                if code.needsPIN {
+                    TextField("八位配对码", text: $pin).keyboardType(.numberPad).textContentType(.oneTimeCode)
+                }
                 Button("配对并记住设备") { connect(code, remember: true) }
                 Button("仅本次连接") { connect(code, remember: false) }
                 Button("取消", role: .cancel) {}
@@ -229,15 +233,18 @@ struct Welcome: View {
         raw = ""
     }
     func prepare(_ text: String) {
+        pin = ""
         do { candidate = try PairCode.parse(text) } catch { library.problem = error.localizedDescription }
     }
-    func connect(_ code: PairCode, remember: Bool) {
+    func connect(_ candidate: PairCode, remember: Bool) {
+        let pin = self.pin
+        self.pin = ""
         busy = true
         Task {
             defer { busy = false }
             do {
                 let pc = try await Gateway.pair(
-                    code, name: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone", remember: remember
+                    candidate.entering(pin), name: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone", remember: remember
                 )
                 if remember {
                     do { try library.save(pc) } catch {

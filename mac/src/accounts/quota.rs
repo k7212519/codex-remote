@@ -29,15 +29,10 @@ pub(super) fn windows(reply: &Value, workspace: &str) -> Api<Value> {
     Ok(result)
 }
 
-pub(super) async fn read(app: &App, vault: &mut Vault, home: &Path, id: &str) -> Api<Value> {
-    let pending = vault.entry(id)?.pending;
-    let session = Session::open(&app.root, home, id, vault.credential(id)?, pending)?;
+async fn query(bin: &Path, session: &Session) -> Api<Value> {
     let workspace = profile(session.auth())?.workspace;
-    let bin = config::account_binary(&app.root)?;
-    // Serialize credential rotation with switches and wakes, but bound the
-    // wait for one account even if the service is offline.
-    let result = timeout(Duration::from_secs(12), async {
-        let mut client = rpc::Client::isolated(&bin, session.dir.path()).await?;
+    timeout(Duration::from_secs(12), async {
+        let mut client = rpc::Client::isolated(bin, session.dir.path()).await?;
         let reply = client
             .request(
                 "account/rateLimits/read",
@@ -46,7 +41,51 @@ pub(super) async fn read(app: &App, vault: &mut Vault, home: &Path, id: &str) ->
             .await?;
         windows(&reply, &workspace)
     })
-    .await;
-    session.finish(vault, home, id)?;
-    result.map_err(|_| err(504, "额度查询超时"))?
+    .await
+    .map_err(|_| err(504, "额度查询超时"))?
+}
+
+// The caller holds the account lock throughout the batch. Only isolated
+// app-server reads overlap. Commit rotated credentials to one vault in order.
+pub(super) async fn read(
+    app: &App,
+    vault: &mut Vault,
+    home: &Path,
+    ids: Vec<String>,
+    single: bool,
+) -> Api<Value> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    if ids.len() > 6 {
+        return Err(err(400, "每次最多查询 6 个账号"));
+    }
+    let bin = config::account_binary(&app.root)?;
+    let mut pending = FuturesUnordered::new();
+    let mut results = json!({});
+    for id in ids {
+        let session = vault
+            .credential(&id)
+            .and_then(|auth| Session::open(&app.root, home, &id, auth, vault.entries[&id].pending));
+        let bin = &bin;
+        pending.push(async move {
+            let result = match session {
+                Ok(session) => {
+                    let reply = query(bin, &session).await;
+                    Ok((session, reply))
+                }
+                Err(error) => Err(error),
+            };
+            (id, result)
+        });
+    }
+    while let Some((id, result)) = pending.next().await {
+        let reply = result.and_then(|(session, reply)| {
+            session.finish(vault, home, &id)?;
+            reply
+        });
+        if single {
+            return reply;
+        }
+        results[id] = reply.unwrap_or_else(|error| json!({"error":error.1}));
+    }
+    Ok(results)
 }

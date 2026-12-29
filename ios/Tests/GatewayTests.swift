@@ -14,10 +14,11 @@
             let file = Self.fixture
             defer { try? FileManager.default.removeItem(at: file) }
             let data = try Data(contentsOf: file)
-            let code = try PairCode.parse(String(decoding: data, as: UTF8.self))
+            struct Grant: Decodable { let pairingURL, pin, password: String }
+            let grant = try JSONDecoder().decode(Grant.self, from: data)
+            let code = try PairCode.parse(grant.pairingURL).entering(grant.pin)
             guard URL(string: code.address)?.host == "127.0.0.1" else { throw Failure("测试只支持回环地址") }
-            struct Secret: Decodable { let password: String }
-            let password = try JSONDecoder().decode(Secret.self, from: data).password
+            let password = grant.password
             let wrong = Gateway(address: code.address, fingerprint: String(repeating: "0", count: 64))
             await #expect(throws: Failure.self) { let _: Receipt = try await wrong.get("info") }
             let pc = try await Gateway.pair(code, name: "Simulator")

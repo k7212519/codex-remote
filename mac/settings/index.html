@@ -63,12 +63,13 @@
               <svg id="waves" aria-hidden="true" viewBox="0 0 610 230" preserveAspectRatio="none"></svg>
               <div class="intro">
                 <h2>连接手机</h2>
-                <p>用手机相机扫描二维码，<br>在浏览器中输入一次性配对码。</p>
+                <p>用手机相机或 iOS 客户端扫码，<br>再输入八位配对码。</p>
+                <small id="fingerprint"></small>
                 <div id="pin"></div>
                 <small id="expires"></small>
                 <button id="rotate" class="primary">生成配对码</button>
               </div>
-              <div id="qr" aria-label="手机访问地址二维码"></div>
+              <div id="qr" aria-label="手机配对二维码"></div>
             </div>
             <h2 class="caption">连接信息</h2>
             <div class="group info">
@@ -109,8 +110,6 @@
           <label>Codex 路径<input id="codexBinary" placeholder="自动检测" /></label>
           <label>允许选择全部聊天<input type="checkbox" id="all" checked /></label>
           <textarea rows="4" aria-label="授权聊天 ID" id="ids" placeholder="每行一个授权聊天 ID"></textarea>
-          <button type="button" id="native">显示原生客户端配对码</button>
-          <div id="nativeQR"></div>
         </details>
         <p>
           <small>启动时会尝试恢复上次使用的地址。HTTP 会明文传输数据，请仅在可信的私人网络中使用。</small>

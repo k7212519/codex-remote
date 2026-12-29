@@ -276,6 +276,7 @@ private struct PastedPhoto: Transferable {
 private struct AttachmentPaste: ViewModifier {
     let session: Workspace
     func body(content: Content) -> some View {
+        #if compiler(>=6.4)
         if #available(iOS 27, *) {
             content.pasteDestination(for: PastedPhoto.self) { items in
                 let id = session.selected
@@ -290,5 +291,8 @@ private struct AttachmentPaste: ViewModifier {
         } else {
             content
         }
+        #else
+        content
+        #endif
     }
 }

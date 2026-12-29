@@ -18,7 +18,7 @@ Codex Remote 的 [本机管理模块](../mac/src/accounts.rs) 在独立目录启
 
 ## 剩余额度
 
-[额度查询](../mac/src/accounts/quota.rs) 与唤醒共用隔离登录副本和令牌更新检查。打开菜单栏的连接菜单或查看「已保存账号」时，应用共用内存缓存，逐个调用桌面内置 app-server 的 `account/rateLimits/read`，优先使用 `rateLimitsByLimitId.codex`，兼容 `rateLimits`。按 300 和 10080 分钟识别两个窗口，核对响应中提供的工作区 ID，仅返回剩余百分比和重置时间戳。原生界面只在内存中缓存结果，按本机时钟更新倒计时。到达重置时间后重新查询，不推测额度已恢复。
+[额度查询](../mac/src/accounts/quota.rs) 与唤醒共用隔离登录副本和令牌更新检查。打开菜单栏的连接菜单或查看「已保存账号」时，应用共用内存缓存，每批最多 6 个账号并行调用桌面内置 app-server 的 `account/rateLimits/read`，优先使用 `rateLimitsByLimitId.codex`，兼容 `rateLimits`。按 300 和 10080 分钟识别两个窗口，核对响应中提供的工作区 ID，仅返回剩余百分比和重置时间戳。原生界面只在内存中缓存结果，按本机时钟更新倒计时。到达重置时间后重新查询，不推测额度已恢复。
 
 ## 定时唤醒如何运行
 

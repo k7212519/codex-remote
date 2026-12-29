@@ -50,7 +50,6 @@ pub struct Gateway {
     closed: std::sync::atomic::AtomicBool,
 }
 struct Pairing {
-    code: String,
     pin: Option<String>,
     until: i64,
     attempts: HashMap<IpAddr, (i64, u32)>,
@@ -58,7 +57,6 @@ struct Pairing {
 impl Pairing {
     fn new() -> Self {
         Self {
-            code: random::<16>(),
             pin: None,
             until: 0,
             attempts: HashMap::new(),
@@ -226,6 +224,27 @@ async fn bind(host: &str, port: u16) -> Api<TcpListener> {
         .map_err(|_| err(409, "无法监听，请检查端口和网卡"))
 }
 impl Gateway {
+    fn web_address(&self) -> Option<String> {
+        let port = self.config["webPort"].as_u64()?;
+        let scheme = if self.web_fingerprint.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        Some(format!("{scheme}://{}:{port}", self.web_host))
+    }
+
+    // The browser opens the web origin. The app reads the pinned TLS endpoint
+    // from the fragment. Never include a credential in the URL.
+    fn pairing_url(&self) -> Option<String> {
+        Some(format!(
+            "{}/#remote={}&sha256={}",
+            self.web_address()?,
+            self.address.strip_prefix("https://")?,
+            self.identity.fingerprint
+        ))
+    }
+
     pub async fn status(&self) -> Api<Value> {
         let chats = self.worker.call("chats", json!({})).await?;
         let devices:Vec<_>=self.devices.lock().await.iter().filter_map(|d|{
@@ -235,7 +254,7 @@ impl Gateway {
         let pairing = self.pairing.lock().await;
         let available = pairing.pin.is_some() && pairing.until > now();
         Ok(
-            json!({"running":true,"pinAvailable":available,"webAddress":self.config["webPort"].as_u64().map(|p|format!("{}://{}:{p}",if self.web_fingerprint.is_some() {"https"}else{"http"},self.web_host)),"webFingerprint":self.web_fingerprint,"mode":self.config["mode"],"address":self.address,"fingerprint":self.identity.fingerprint,"deviceId":self.identity.id,"devices":devices,"chats":chats}),
+            json!({"running":true,"pinAvailable":available,"webAddress":self.web_address(),"pairingURL":self.pairing_url(),"webFingerprint":self.web_fingerprint,"mode":self.config["mode"],"address":self.address,"fingerprint":self.identity.fingerprint,"deviceId":self.identity.id,"devices":devices,"chats":chats}),
         )
     }
     pub async fn pairing(&self, rotate: bool, mut network: Value) -> Value {
@@ -250,9 +269,7 @@ impl Gateway {
         }
         network["pin"] = json!(p.pin);
         network["address"] = json!(self.address);
-        if p.until > now() {
-            network["code"] = json!(p.code);
-        }
+        network["pairingURL"] = json!(self.pairing_url());
         network["fingerprint"] = json!(self.identity.fingerprint);
         network["expiresAt"] = json!(
             chrono::DateTime::from_timestamp_millis(p.until)
@@ -293,26 +310,19 @@ impl Gateway {
             .pin
             .as_ref()
             .is_some_and(|pin| equal(input["code"].as_str().unwrap_or_default(), pin));
-        if !by_pin
-            && !equal(
-                &hash(input["code"].as_str().unwrap_or_default().as_bytes()),
-                &hash(p.code.as_bytes()),
-            )
-        {
+        if !by_pin {
             return Err(err(403, "配对码不正确"));
         }
         let mut rows = self.devices.lock().await;
         if rows.len() >= 16 {
             return Err(err(409, "请先清理已授权设备"));
         }
-        let temporary = input["remember"] == false || (by_pin && input["remember"] != true);
+        let temporary = input["remember"] != true;
         let token = random::<32>();
         let mut next = rows.clone();
         next.push(json!({"temporary":temporary,"name":input["name"].as_str().unwrap_or("网页控制端").chars().take(60).collect::<String>(),"createdAt":now(),"tokenHash":hash(token.as_bytes())}));
         self.persist(&next)?;
-        // The displayed PIN and native QR are two representations of one grant.
         p.pin = None;
-        p.code.clear();
         p.until = 0;
         *rows = next;
         Ok(
@@ -775,6 +785,15 @@ done
             assert_eq!(version, json!({"installed":VERSION,"latest":null}));
         }
         let pin = g.pairing(true, json!({})).await;
+        assert!(pin.get("code").is_none());
+        assert_eq!(
+            pin["pairingURL"],
+            format!(
+                "http://127.0.0.1:{port}/#remote={}&sha256={}",
+                g.address.trim_start_matches("https://"),
+                g.identity.fingerprint
+            )
+        );
         let h = format!(
             "x-address: {}\r\nx-fingerprint: {}\r\n",
             g.address,
@@ -794,7 +813,7 @@ done
                 port,
                 "/v1/pair",
                 &h,
-                &json!({"code":pin["code"]}).to_string()
+                &json!({"code":pin["pin"]}).to_string()
             )
             .await
             .0,

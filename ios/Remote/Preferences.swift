@@ -84,7 +84,7 @@ struct Preferences: View {
             }
             if !session.demo && session.computer.temporary != true {
                 Section {
-                    Toggle("离线缓存授权聊天", isOn: Binding(get: { session.canCache }, set: session.setCache)).disabled(
+                    Toggle("离线缓存授权聊天", isOn: Binding(get: { session.canCache }, set: { session.setCache($0) })).disabled(
                         session.computer.passwordRequired)
                     Button("清除聊天缓存", systemImage: "trash", role: .destructive) { clearing = true }
                 } footer: {
@@ -174,7 +174,7 @@ struct PrivacyView: View {
                 Link("查看完整隐私政策", destination: url)
             }
             Section("连接 Mac") {
-                Text("在 Mac 的「远程连接设置」启用局域网访问，点按「生成 iOS 配对码」。旧版可在「局域网设置」的高级设置中显示原生客户端配对码。请勿分享配对码。")
+                Text("在 Mac 的「远程连接设置」启用局域网访问，点按「生成配对码」。扫码后输入 Mac 上的八位配对码。请勿分享配对码。")
                 Text("选择聊天时会尝试在 Mac 上打开该会话。长按聊天可选择只在手机上查看。仅显示历史时不能控制正在执行的任务。")
             }
             Section("数据去向") {

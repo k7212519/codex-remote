@@ -75,8 +75,7 @@ header {justify-content:space-between;padding:39px var(--pad) 22px;flex:none}
 #rotate {margin-top:19px;padding:8px 17px;border-radius:22px}
 #rotate svg {width:16px;height:16px;stroke-width:2.8}
 #qr {padding:6px;background:white;border-radius:16px;box-shadow:0 9px 24px #25469923,0 1px 3px #183d7922;flex:none}
-#qr svg,#nativeQR svg {width:clamp(132px,17.8vw,175px);height:auto;fill:black;stroke:none}
-#nativeQR svg {width:min(300px,100%);margin:12px auto}
+#qr svg {width:clamp(132px,17.8vw,175px);height:auto;fill:black;stroke:none}
 #pin {font:600 25px ui-monospace,monospace;letter-spacing:3px;margin-top:9px;user-select:text}
 #expires {display:block;font-size:11.5px;margin-top:4px}
 #pin:not(:empty) ~ #rotate {margin-top:8px;padding:4px 10px;font-size:12px}

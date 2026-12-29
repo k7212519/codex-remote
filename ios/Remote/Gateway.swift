@@ -12,12 +12,30 @@ struct PairCode: Sendable, Decodable {
         else { return false }
         return address == "https://\(host):\(port)"
     }
-    static func parse(_ raw: String) throws -> Self {
+    var needsPIN: Bool { code.isEmpty }
+
+    func entering(_ pin: String) throws -> Self {
+        guard needsPIN else { return self }
+        guard pin.wholeMatch(of: /[0-9]{8}/) != nil else { throw Failure("请输入 Mac 上的八位配对码。") }
+        return Self(address: address, fingerprint: fingerprint, code: pin, expiresAt: nil)
+    }
+
+    static func parse(_ text: String) throws -> Self {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.utf8.count < 8192, let url = URLComponents(string: raw),
+            ["http", "https"].contains(url.scheme), url.host?.isEmpty == false,
+            url.user == nil, url.password == nil, url.query == nil, url.path == "/",
+            let match = url.percentEncodedFragment?.wholeMatch(of: /remote=([0-9.]+:[0-9]+)&sha256=([0-9a-f]{64})/),
+            validAddress("https://\(match.1)")
+        {
+            return Self(address: "https://\(match.1)", fingerprint: String(match.2), code: "", expiresAt: nil)
+        }
+        // Older Mac releases used a JSON QR containing the one-time credential.
         guard raw.utf8.count < 8192, let item = try? JSONDecoder().decode(Self.self, from: Data(raw.utf8)),
             validAddress(item.address), item.fingerprint.wholeMatch(of: /[0-9a-f]{64}/) != nil,
             item.code.wholeMatch(of: /[0-9a-f]{32}/) != nil
         else {
-            throw Failure("请使用 Mac 上的「生成 iOS 配对码」。网页地址或八位数字无法用于原生配对。")
+            throw Failure("请扫描 Mac「远程连接」中的二维码，或粘贴完整配对链接，再输入八位配对码。")
         }
         if let expires = item.expiresAt {
             guard let date = try? Date(expires, strategy: .iso8601), date > Date() else {

@@ -45,6 +45,13 @@ struct ProtocolTests {
         let raw =
             #"{"address":"https://192.168.1.4:9443","code":"0123456789abcdef0123456789abcdef","fingerprint":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","expiresAt":"2099-01-01T12:30:00.521+00:00","unused":"discard"}"#
         let value = try PairCode.parse(raw)
+        let link = "https://mac.example:47832/#remote=192.168.1.4:9443&sha256=\(value.fingerprint)"
+        let target = try PairCode.parse(link)
+        #expect(target.address == value.address && target.needsPIN && target.fingerprint == value.fingerprint)
+        #expect(try target.entering("01234567").code == "01234567")
+        #expect(throws: Failure.self) { try target.entering("1234567a") }
+        #expect(throws: Failure.self) { try PairCode.parse(String(link.dropLast())) }
+        #expect(throws: Failure.self) { try PairCode.parse(link.replacingOccurrences(of: ":9443", with: ":0")) }
         #expect(value.address == "https://192.168.1.4:9443")
         #expect(throws: Failure.self) { try PairCode.parse(raw.replacingOccurrences(of: "2099", with: "2020")) }
         #expect(throws: Failure.self) { try PairCode.parse(raw.replacingOccurrences(of: "https:", with: "http:")) }

@@ -138,6 +138,24 @@ while IFS= read -r request; do
       echo '{"method":"account/login/completed","params":{"success":true,"loginId":"fixture"}}';;
     *'"method":"account/rateLimits/read"'*)
       test "$HOME" = "$CODEX_HOME"
+      if test -f "$0.batch"; then
+        # Neither query can finish until both isolated processes are live.
+        wait_for_peer() {
+          touch "$0.$1"
+          attempts=0
+          while ! test -f "$0.$2"; do
+            attempts=$((attempts+1))
+            test "$attempts" -lt 150 || exit 1
+            sleep 0.02
+          done
+        }
+        if grep -q '"account_id":"one"' "$CODEX_HOME/auth.json"; then
+          wait_for_peer one two
+          echo '{"id":2,"result":{"accountId":"wrong"}}'
+          continue
+        fi
+        wait_for_peer two one
+      fi
       grep -q '"account_id":"two"' "$CODEX_HOME/auth.json"
       echo '{"id":2,"result":{"accountId":"two","rateLimits":{"primary":{"usedPercent":27,"windowDurationMins":300,"resetsAt":1900000000},"credits":"secret-balance"}}}';;
     *'"method":"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}';;
@@ -168,6 +186,13 @@ done
     assert_eq!(
         fs::read_to_string(&desktop).unwrap(),
         auth("one").to_string()
+    );
+    fs::write(bin.with_extension("batch"), "").unwrap();
+    let batch = m.accounts(json!({"action":"quota","ids":[one,two]}));
+    assert_eq!(batch[one.as_str().unwrap()]["error"], "额度所属账号不匹配");
+    assert_eq!(
+        batch[two.as_str().unwrap()],
+        json!({"fiveHour":{"remainingPercent":73.0,"resetsAt":1900000000}})
     );
     assert!(!bin.with_extension("calls").exists());
     m.accounts(json!({"action":"switch","id":two}));

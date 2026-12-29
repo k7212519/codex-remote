@@ -158,7 +158,7 @@ async fn switch(app: &App, vault: &mut Vault, home: &Path, id: &str) -> Api<()> 
 // Keep the single-account command compatible with existing editors. Validate
 // every target before writing a plan or dispatching a billable request.
 fn targets(input: &Value, vault: &Vault) -> Api<Vec<String>> {
-    let invalid = || err(400, "请选择唤醒账号，不能重复选择");
+    let invalid = || err(400, "请选择账号，不能重复选择");
     let ids: Vec<String> = match (input.get("ids"), input.get("id")) {
         (Some(ids), None) => serde_json::from_value(ids.clone()).map_err(|_| invalid())?,
         (None, Some(Value::String(id))) => vec![id.clone()],
@@ -193,7 +193,10 @@ pub(crate) async fn handle(app: &Arc<App>, input: Value) -> Api<Value> {
     }
     match action {
         "list" => vault.import_default(&home)?,
-        "quota" => return quota::read(app, &mut vault, &home, id).await,
+        "quota" => {
+            let ids = targets(&input, &vault)?;
+            return quota::read(app, &mut vault, &home, ids, input.get("id").is_some()).await;
+        }
         "login" => return login(app, &mut state).await,
         "cancel" => {
             if let Some(task) = state.login.take() {

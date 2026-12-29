@@ -70,7 +70,6 @@ function qr(id, text) {
 }
 function hide() {
   until = 0;
-  $('nativeQR').replaceChildren();
   $('pin').textContent = '';
   $('expires').textContent = '';
 }
@@ -116,16 +115,19 @@ async function update(init = false, refresh = false) {
   $('deviceTitle').textContent = g.devices.length ? '已配对 ' + g.devices.length + ' 台设备' : '设备列表';
   $('state').className = g.running ? 'on' : '';
   $('live').hidden = !g.running;
-  $('native').disabled = !g.running;
-  if (g.running && !g.pinAvailable && ($('pin').textContent || $('nativeQR').childElementCount)) {
+  if (g.running && !g.pinAvailable && $('pin').textContent) {
     hide();
     $('expires').textContent = '配对码已使用，请为其他设备生成新码';
   }
   $('start').textContent = g.running ? '应用设置并生成新码' : '启用局域网访问';
   if (g.running && g.webAddress) {
-    if ($('url').textContent !== g.webAddress) {
+    const link = g.pairingURL || g.webAddress;
+    if ($('qr').dataset.link !== link) {
+      $('qr').dataset.link = link;
+      $('fingerprint').textContent = g.fingerprint ? '指纹 ' + g.fingerprint.slice(0,8) + '…' + g.fingerprint.slice(-8) : '';
+      $('fingerprint').title = g.fingerprint || '';
       $('url').textContent = g.webAddress;
-      qr('qr', g.webAddress);
+      qr('qr', link);
     }
   } else hide();
   $('desktop').textContent =
@@ -184,17 +186,12 @@ async function run(fn) {
     busy = false;
   }
 }
-async function pair(config, native = false) {
+async function pair(config) {
   hide();
   const p = await call('pairing', { mode: 'existing', rotate: true, apply: !!config, config });
   until = Date.parse(p.expiresAt);
-  if (native) {
-    delete p.pin;
-    qr('nativeQR', JSON.stringify(p));
-  } else {
-    $('pin').textContent = p.pin;
-    if (config) showPage('home');
-  }
+  $('pin').textContent = p.pin;
+  if (config) showPage('home');
   tick();
 }
 function tick() {
@@ -226,7 +223,6 @@ $('settings').onsubmit = (e) => {
   );
 };
 $('rotate').onclick = () => run(() => pair());
-$('native').onclick = () => run(() => pair(undefined, true));
 $('stop').onclick = () => run(() => call('stop', {}));
 $('refresh').onclick = () => run(() => update(false, true));
 function tlsFields(changed) {

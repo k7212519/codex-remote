@@ -17,11 +17,17 @@ final class Menu {
     ]
     var accountState = Object()
     var reads = [String]()
+    var pendingQuota: (() -> Void)?
+    var delayQuota = false
+    var failQuota = false
+    var remaining = 82.0
     var running=false
     var routes=[String]()
     func call(_ route:String,_ completion:@escaping(Object)->Void){
         completion(["gateway":["running":running,"pinAvailable":running,
-            "webAddress":"http://192.168.0.1:47832","devices":[["name":"测试设备","id":"fixture"]]],
+            "webAddress":"http://192.168.0.1:47832",
+            "pairingURL":"http://192.168.0.1:47832/#remote=192.168.0.1:9443&sha256="+String(repeating:"a",count:64),
+            "fingerprint":String(repeating:"a",count:64),"devices":[["name":"测试设备","id":"fixture"]]],
             "addresses":[["name":"en0","address":"192.168.0.1"]],
             "version":"test"])
     }
@@ -40,11 +46,21 @@ final class Menu {
                 accountState = ["running":id]
                 completion(["rows":accounts,"tasks":tasks,"running":id])
             } else if input["action"] as? String == "quota" {
-                let id = input["id"] as! String
-                reads.append(id)
+                let ids = input["ids"] as! [String]
+                if !accountState.keys.contains("rows") { precondition(ids == ["mock","other"]) }
+                reads.append(contentsOf:ids)
+                if failQuota { completion(["error":"模拟超时"]); return }
                 let now = floor(Date().timeIntervalSince1970)
-                completion(["fiveHour":["remainingPercent":id == "mock" ? 82.0 : 12.0,"resetsAt":now+5400],
-                            "weekly":["remainingPercent":46.0,"resetsAt":now+320000]])
+                var reply = Object()
+                for id in ids {
+                    reply[id] = ["fiveHour":["remainingPercent":id == "mock" ? remaining : 12.0,"resetsAt":now+5400],
+                                 "weekly":["remainingPercent":46.0,"resetsAt":now+320000]]
+                }
+                if delayQuota {
+                    pendingQuota = { completion(reply) }
+                } else {
+                    completion(reply)
+                }
             } else { completion(accountState.merging(["rows":accounts,"tasks":tasks]) { current,_ in current }) }
             return
         }
@@ -78,7 +94,11 @@ final class Menu {
         let status = NSMenu()
         status.addItem(.separator())
         status.addItem(withTitle:"远程连接设置…", action:nil, keyEquivalent:"")
-        for _ in 0..<2 {
+        for opening in 1...2 {
+            if opening == 2 {
+                menu.delayQuota = true
+                menu.remaining = 77
+            }
             panel.menuWillOpen(status)
             precondition(status.items.count == 4 && status.items[2].isSeparatorItem)
             let entries = status.items.compactMap { $0.view }.flatMap(views)
@@ -106,9 +126,17 @@ final class Menu {
             }
             let switches = entries.compactMap { $0 as? NSButton }
             precondition(switches.count == 1 && switches[0].title == "切换" && switches[0].isEnabled)
+            precondition(menu.reads.count == opening * 2)
+            if opening == 2 {
+                // The cached meters stay visible until the second batch returns.
+                menu.pendingQuota?()
+                menu.pendingQuota = nil
+                menu.delayQuota = false
+                precondition(meters.map { $0.doubleValue } == [77,46,12,46])
+                precondition(entries.compactMap { ($0 as? NSTextField)?.stringValue }.contains("77%"))
+            }
             panel.menuDidClose(status)
         }
-        precondition(menu.reads == ["mock","other"])
         window.orderBack(nil)
         panel.refresh()
         func click(_ title:String){
@@ -147,7 +175,7 @@ final class Menu {
         click("▸ 高级设置")
         click("启用局域网访问")
         click("生成配对码")
-        click("生成 iOS 配对码")
+        precondition(views(panel).compactMap { $0 as? NSButton }.filter { $0.title.contains("生成") }.map { $0.title } == ["生成配对码"])
         click("配对设备")
         click("撤销")
         click("访问密码")
@@ -214,7 +242,7 @@ final class Menu {
                         precondition(rect.minX >= 0 && rect.maxX <= scroll.contentSize.width && rect.width >= button.intrinsicContentSize.width)
                     }
                     let bars = views(panel).compactMap{$0 as? NSProgressIndicator}
-                    precondition(bars.map{$0.doubleValue} == [82,46,12,46])
+                    precondition(bars.map{$0.doubleValue} == [77,46,12,46])
                     precondition(bars.allSatisfy{$0.frame.width > 60})
                     let index = size.width == 690 ? 1 : 0
                     wake[index].performClick(nil)
@@ -235,7 +263,7 @@ final class Menu {
                 }
             }
         }
-        precondition(menu.reads == ["mock","other"])
+        precondition(menu.reads == ["mock","other","mock","other"])
         precondition(menu.wakes == ["other","mock"] && menu.switches.isEmpty && menu.restarts == 0)
         precondition(Settings.resetText(5400) == "1 小时 30 分后重置")
         precondition(Settings.resetText(90000) == "1 天 1 小时后重置")
@@ -262,7 +290,13 @@ final class Menu {
         precondition(WakeEditor([:]).value() is NSNull)
         click("远程连接")
         click("停止服务")
-        precondition(menu.routes==["pairing","pairing","pairing","revoke","web-tls","stop"])
+        precondition(menu.routes==["pairing","pairing","revoke","web-tls","stop"])
+        menu.failQuota = true
+        panel.menuWillOpen(status)
+        let cached = views(status.items[0].view!).compactMap { ($0 as? NSTextField)?.stringValue }
+        precondition(cached.contains("77%") && cached.contains("刷新失败 · 缓存"))
+        panel.menuDidClose(status)
+        menu.failQuota = false
         for state:Object in [["loggingIn":true],["queued":["other"]],["warning":"无法读取默认登录"]] {
             menu.accountState = state
             panel.menuWillOpen(status)
@@ -291,6 +325,9 @@ final class Menu {
         panel.menuDidClose(status)
         RunLoop.main.run(until:Date().addingTimeInterval(0.1))
         precondition(menu.switches == ["other"] && menu.restarts == 1)
+        click("切换")
+        precondition(window.attachedSheet == nil)
+        precondition(menu.switches == ["other","mock"] && menu.restarts == 2)
         print("AppKit settings smoke passed")
     }
 }
