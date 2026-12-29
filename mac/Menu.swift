@@ -41,7 +41,8 @@ private final class WindowDragArea: NSView {
     }
 }
 
-final class Menu: NSObject, NSApplicationDelegate {
+final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let openMainTitle = "打开主界面"
     var item: NSStatusItem!
     var window: NSWindow!
     var panel: Settings!
@@ -65,7 +66,7 @@ final class Menu: NSObject, NSApplicationDelegate {
         let app = submenu("Codex Remote")
         app.addItem(withTitle: "关于 Codex Remote", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "远程连接设置…", action: #selector(overview), keyEquivalent: ",").target = self
+        app.addItem(withTitle: openMainTitle, action: #selector(overview), keyEquivalent: ",").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏 Codex Remote", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "退出 Codex Remote", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -96,7 +97,7 @@ final class Menu: NSObject, NSApplicationDelegate {
             entry.target = self
             entry.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?.withSymbolConfiguration(style)
         }
-        addItem("远程连接设置…", "dot.radiowaves.left.and.right", #selector(overview), key: ",")
+        addItem(openMainTitle, "dot.radiowaves.left.and.right", #selector(overview), key: ",")
         addItem("以协议直连启动 ChatGPT…", "bolt.horizontal.circle", #selector(directLaunch(_:)))
         addItem("授权窗口辅助同步…", "arrow.triangle.2.circlepath", #selector(authorize))
         menu.addItem(.separator())
@@ -104,6 +105,7 @@ final class Menu: NSObject, NSApplicationDelegate {
 
         window = NSWindow(contentRect:NSRect(x:0,y:0,width:890,height:604),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title = "Codex Remote"
+        window.delegate = self
         window.isReleasedWhenClosed = false
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -186,12 +188,22 @@ final class Menu: NSObject, NSApplicationDelegate {
         alert.runModal()
         quit()
     }
+    func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === window, !closing else { return }
+        NSApp.setActivationPolicy(.accessory)
+    }
     @objc func show(){
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
     }
-    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        show()
+        return false
+    }
     @objc func overview(){show();panel.go(0)}
     @objc func authorize(){
         if AXIsProcessTrusted() {

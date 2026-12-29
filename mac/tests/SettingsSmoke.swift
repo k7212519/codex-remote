@@ -20,6 +20,7 @@ final class Menu {
     var pendingQuota: (() -> Void)?
     var delayQuota = false
     var failQuota = false
+    var quotaOverrides = [String:Object]()
     var remaining = 82.0
     var running=false
     var routes=[String]()
@@ -53,7 +54,7 @@ final class Menu {
                 let now = floor(Date().timeIntervalSince1970)
                 var reply = Object()
                 for id in ids {
-                    reply[id] = ["fiveHour":["remainingPercent":id == "mock" ? remaining : 12.0,"resetsAt":now+5400],
+                    reply[id] = quotaOverrides[id] ?? ["fiveHour":["remainingPercent":id == "mock" ? remaining : 12.0,"resetsAt":now+5400],
                                  "weekly":["remainingPercent":46.0,"resetsAt":now+320000]]
                 }
                 if delayQuota {
@@ -93,7 +94,7 @@ final class Menu {
         }
         let status = NSMenu()
         status.addItem(.separator())
-        status.addItem(withTitle:"远程连接设置…", action:nil, keyEquivalent:"")
+        status.addItem(withTitle:"打开主界面", action:nil, keyEquivalent:"")
         for opening in 1...2 {
             if opening == 2 {
                 menu.delayQuota = true
@@ -297,6 +298,53 @@ final class Menu {
         precondition(cached.contains("77%") && cached.contains("刷新失败 · 缓存"))
         panel.menuDidClose(status)
         menu.failQuota = false
+        // A weekly-only reply replaces two cached windows while the menu is open.
+        menu.quotaOverrides["other"] = ["weekly":["remainingPercent":46.0,"resetsAt":Date().timeIntervalSince1970 + 320000]]
+        menu.delayQuota = true
+        panel.menuWillOpen(status)
+        let pro = status.items[1].view!
+        let switchButton = pro.subviews.compactMap { $0 as? NSButton }.first!
+        let buttonFrame = switchButton.frame
+        func bars(_ view:NSView) -> [NSProgressIndicator] { views(view).compactMap { $0 as? NSProgressIndicator } }
+        func texts(_ view:NSView) -> [String] { views(view).compactMap { ($0 as? NSTextField)?.stringValue } }
+        precondition(bars(pro).count == 2)
+        menu.pendingQuota?()
+        menu.pendingQuota = nil
+        menu.delayQuota = false
+        precondition(pro === status.items[1].view && switchButton.frame == buttonFrame)
+        precondition(bars(pro).map { $0.doubleValue } == [46])
+        let weekly = bars(pro)[0]
+        let frame = weekly.convert(weekly.bounds,to:pro)
+        precondition(frame.minX == 14 && frame.width == 174 && frame.maxX < buttonFrame.minX)
+        precondition(texts(pro).contains("周额度") && texts(pro).contains("46%"))
+        precondition(texts(pro).contains("3天16时后重置") && !texts(pro).contains("5 小时"))
+        precondition(bars(status.items[0].view!).count == 2)
+        panel.menuDidClose(status)
+        panel.go(5)
+        for size in [NSSize(width:690,height:490),NSSize(width:890,height:604)] {
+            panel.frame.size = size
+            panel.layoutSubtreeIfNeeded()
+            precondition(bars(panel).map { $0.doubleValue } == [77,46,46])
+            precondition(bars(panel).allSatisfy { $0.frame.width > 60 })
+            precondition(texts(panel).filter { $0 == "5 小时额度" }.count == 1)
+            precondition(texts(panel).filter { $0 == "周额度" }.count == 2)
+            precondition(!texts(panel).contains("暂无额度数据"))
+        }
+        menu.failQuota = true
+        panel.menuWillOpen(status)
+        precondition(bars(status.items[1].view!).count == 1)
+        precondition(texts(status.items[1].view!).contains("刷新失败 · 缓存"))
+        panel.menuDidClose(status)
+        menu.failQuota = false
+        menu.quotaOverrides = ["mock":["fiveHour":["remainingPercent":0.0]],"other":[:]]
+        panel.menuWillOpen(status)
+        precondition(texts(status.items[0].view!).contains("0%"))
+        precondition(texts(status.items[0].view!).contains("5 小时额度"))
+        precondition(bars(status.items[1].view!).isEmpty && texts(status.items[1].view!).contains("暂无额度数据"))
+        precondition(bars(panel).map { $0.doubleValue } == [0] && texts(panel).contains("剩余 0%"))
+        precondition(texts(panel).filter { $0 == "暂无额度数据" }.count == 1)
+        panel.menuDidClose(status)
+        menu.quotaOverrides.removeAll()
         for state:Object in [["loggingIn":true],["queued":["other"]],["warning":"无法读取默认登录"]] {
             menu.accountState = state
             panel.menuWillOpen(status)

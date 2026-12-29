@@ -192,6 +192,34 @@ private func qr(_ message:String,_ size:CGFloat)->NSImageView {
     return view
 }
 
+// A missing window and a reported 0% have different meanings, regardless of plan.
+private struct QuotaSnapshot {
+    struct Window {
+        let title: String
+        let remaining: Double
+        let reset: Date?
+    }
+    let windows: [Window]
+    let error: String?
+    let message: String
+
+    init(_ data: Object? = nil, cached: QuotaSnapshot? = nil) {
+        error = data?["error"] as? String
+        if error != nil {
+            windows = cached?.windows ?? []
+            message = "读取失败"
+        } else {
+            windows = [("fiveHour","5 小时"),("weekly","周")].compactMap { key,title in
+                guard let entry = data?[key] as? Object,
+                      let remaining = entry["remainingPercent"] as? Double else { return nil }
+                let reset = (entry["resetsAt"] as? Double).map { Date(timeIntervalSince1970:$0) }
+                return Window(title:title,remaining:remaining,reset:reset)
+            }
+            message = data == nil ? "等待读取" : "暂无额度数据"
+        }
+    }
+}
+
 final class Settings:NSView {
     weak var owner:Menu?
     override var isFlipped:Bool{true}
@@ -523,10 +551,10 @@ final class Settings:NSView {
 
     private weak var openAccountMenu: NSMenu?
     private var menuTimer: Timer?
-    private var menuQuotas = [String:[MenuQuotaView]]()
+    private var menuQuotas = [String:MenuQuotaGroup]()
     // The menu and saved accounts tab share one batch of concurrent quota reads.
     // Keep results out of the saved index and the shared gateway status.
-    private var quotas = [String:Object]()
+    private var quotas = [String:QuotaSnapshot]()
     private var quotaDue = [String:Date]()
     private var readingQuota = false
     private var countdowns = [(NSTextField,Date)]()
@@ -546,22 +574,17 @@ final class Settings:NSView {
             self.readingQuota = false
             for id in batch where self.accountRows.contains(where: { $0["id"] as? String == id }) {
                 let data = reply[id] as? Object ?? ["error":reply["error"] ?? "额度查询失败"]
-                if let error = data["error"], var cached = self.quotas[id] {
-                    cached["error"] = error
-                    self.quotas[id] = cached
-                } else {
-                    self.quotas[id] = data
-                }
+                let snapshot = QuotaSnapshot(data,cached:self.quotas[id])
+                self.quotas[id] = snapshot
                 let now = Date()
-                var due = now.addingTimeInterval(data["error"] == nil ? 300 : 60)
-                for key in ["fiveHour","weekly"] {
-                    if let seconds = (data[key] as? Object)?["resetsAt"] as? Double {
-                        let reset = Date(timeIntervalSince1970:seconds)
-                        if reset > now { due = min(due,reset) }
+                var due = now.addingTimeInterval(snapshot.error == nil ? 300 : 60)
+                if snapshot.error == nil {
+                    for reset in snapshot.windows.compactMap({ $0.reset }) where reset > now {
+                        due = min(due,reset)
                     }
                 }
                 self.quotaDue[id] = due
-                self.updateMenuQuota(id)
+                self.menuQuotas[id]?.update(snapshot)
             }
             self.loadQuotas()
             if self.page == 5 && !self.showingTasks {
@@ -577,38 +600,42 @@ final class Settings:NSView {
         render()
     }
 
-    private func quotaLine(_ title:String, _ key:String, _ data:Object?) -> NSView {
+    private func quotaLines(_ snapshot: QuotaSnapshot) -> [NSView] {
+        if snapshot.windows.isEmpty {
+            let message = hint(snapshot.message)
+            message.toolTip = snapshot.error
+            return [message]
+        }
+        return snapshot.windows.map { quotaLine($0,error:snapshot.error) }
+    }
+
+    private func quotaLine(_ quota: QuotaSnapshot.Window, error: String?) -> NSView {
+        let title = quota.title + "额度"
+        let remaining = quota.remaining
         let name = label(title,13,.medium)
         name.widthAnchor.constraint(equalToConstant:74).isActive = true
-        let window = data?[key] as? Object
-        let remaining = window?["remainingPercent"] as? Double
         let bar = NSProgressIndicator()
         bar.style = .bar
         bar.isIndeterminate = false
         bar.controlSize = .small
         bar.minValue = 0
         bar.maxValue = 100
-        bar.doubleValue = remaining ?? 0
+        bar.doubleValue = remaining
         bar.setAccessibilityLabel(title + "剩余")
         bar.setContentHuggingPriority(.defaultLow,for:.horizontal)
         bar.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
-        let percent = label(remaining.map { "剩余 \(Int($0.rounded()))%" } ?? "—",12,.medium)
+        let percent = label("剩余 \(Int(remaining.rounded()))%",12,.medium)
         percent.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
         percent.alignment = .right
         percent.widthAnchor.constraint(equalToConstant:72).isActive = true
-        if let remaining, remaining <= 20 { percent.textColor = remaining <= 5 ? .systemRed : .systemOrange }
+        if remaining <= 20 { percent.textColor = remaining <= 5 ? .systemRed : .systemOrange }
         let reset = label("",12,.regular,.secondaryLabelColor)
         reset.alignment = .right
         reset.widthAnchor.constraint(equalToConstant:134).isActive = true
-        if remaining == nil {
-            reset.stringValue = data == nil ? "等待读取" : data?["error"] != nil ? "读取失败" : "暂无数据"
-            reset.toolTip = data?["error"] as? String
-            return row(name,NSView(),percent,reset)
-        } else if let error = data?["error"] as? String {
+        if let error {
             reset.stringValue = "刷新失败，显示缓存"
             reset.toolTip = error
-        } else if let seconds = window?["resetsAt"] as? Double {
-            let date = Date(timeIntervalSince1970:seconds)
+        } else if let date = quota.reset {
             reset.stringValue = Self.resetText(date.timeIntervalSinceNow)
             reset.toolTip = DateFormatter.localizedString(from:date,dateStyle:.medium,timeStyle:.short)
             countdowns.append((reset,date))
@@ -846,7 +873,7 @@ final class Settings:NSView {
             }
             let details = box(needsLogin
                 ? [header,hint("未找到本地凭据。请重新登录同一账号，原唤醒任务会保留。")]
-                : [header,quotaLine("5 小时额度","fiveHour",quotas[id]),quotaLine("周额度","weekly",quotas[id])],16)
+                : [header] + quotaLines(quotas[id] ?? QuotaSnapshot()),16)
             details.spacing = 10
             if active { details.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.09).cgColor }
             content.append(details)
@@ -1116,51 +1143,78 @@ final class MenuQuotaBar: NSProgressIndicator {
     }
 }
 
+private final class MenuQuotaGroup: NSView {
+    private(set) var meters = [MenuQuotaView]()
+
+    func update(_ snapshot: QuotaSnapshot) {
+        // Keep the menu item and its action fixed as asynchronous replies arrive.
+        if snapshot.windows.isEmpty {
+            meters.removeAll()
+            let message = label(snapshot.message,12,.regular,.secondaryLabelColor)
+            message.frame = NSRect(x:0,y:17,width:bounds.width,height:18)
+            message.toolTip = snapshot.error
+            subviews = [message]
+            return
+        }
+        if meters.map({ $0.title }) != snapshot.windows.map({ $0.title }) {
+            let gap: CGFloat = 14
+            let width = (bounds.width + gap) / CGFloat(snapshot.windows.count) - gap
+            meters = snapshot.windows.enumerated().map { index,quota in
+                MenuQuotaView(quota.title,x:CGFloat(index)*(width+gap),width:width)
+            }
+            subviews = meters
+        }
+        for (meter,quota) in zip(meters,snapshot.windows) {
+            meter.update(quota,error:snapshot.error)
+        }
+    }
+}
+
 private final class MenuQuotaView: NSView {
-    private let key: String
+    let title: String
     private let percent = label("",11,.medium)
     private let bar = MenuQuotaBar()
     private let reset = label("",10,.regular,.secondaryLabelColor)
     private var resetAt: Date?
 
-    init(_ title:String, key:String, x:CGFloat) {
-        self.key = key
-        super.init(frame:NSRect(x:x,y:8,width:80,height:51))
-        let caption = label(title,11,.medium,.secondaryLabelColor)
-        caption.frame = NSRect(x:0,y:34,width:38,height:16)
-        percent.frame = NSRect(x:38,y:34,width:42,height:16)
+    init(_ title:String, x:CGFloat, width:CGFloat) {
+        self.title = title
+        super.init(frame:NSRect(x:x,y:0,width:width,height:51))
+        let caption = label(width > 100 ? title + "额度" : title,11,.medium,.secondaryLabelColor)
+        caption.frame = NSRect(x:0,y:34,width:width-42,height:16)
+        percent.frame = NSRect(x:width-42,y:34,width:42,height:16)
         percent.font = .monospacedDigitSystemFont(ofSize:11,weight:.medium)
         percent.alignment = .right
         bar.style = .bar
         bar.isIndeterminate = false
         bar.controlSize = .small
         bar.maxValue = 100
-        bar.frame = NSRect(x:0,y:20,width:80,height:12)
+        bar.frame = NSRect(x:0,y:20,width:width,height:12)
         bar.setAccessibilityLabel(title + "剩余额度")
-        reset.frame = NSRect(x:0,y:0,width:80,height:15)
+        reset.frame = NSRect(x:0,y:0,width:width,height:15)
         reset.font = .monospacedDigitSystemFont(ofSize:10,weight:.regular)
         [caption,percent,bar,reset].forEach { addSubview($0) }
     }
     required init?(coder:NSCoder) { fatalError() }
 
-    func update(_ data:Object?) {
-        let quota = data?[key] as? Object
-        let value = quota?["remainingPercent"] as? Double
-        resetAt = (quota?["resetsAt"] as? Double).map { Date(timeIntervalSince1970:$0.rounded()) }
-        reset.toolTip = resetAt.map { DateFormatter.localizedString(from:$0,dateStyle:.medium,timeStyle:.short) }
-        if value != nil, let error = data?["error"] as? String {
-            resetAt = nil
+    func update(_ quota: QuotaSnapshot.Window, error: String?) {
+        resetAt = error == nil ? quota.reset : nil
+        if let error {
             reset.stringValue = "刷新失败 · 缓存"
             reset.toolTip = error
-        } else if resetAt == nil {
-            reset.stringValue = data == nil ? "等待读取" : data?["error"] != nil ? "读取失败" : "重置时间未知"
+        } else if let resetAt {
+            reset.toolTip = DateFormatter.localizedString(from:resetAt,dateStyle:.medium,timeStyle:.short)
+            updateCountdown()
+        } else {
+            reset.stringValue = "重置时间未知"
+            reset.toolTip = nil
         }
-        updateCountdown()
-        bar.doubleValue = value ?? 0
+        let value = quota.remaining
+        bar.doubleValue = value
         bar.needsDisplay = true
-        percent.stringValue = value.map { "\(Int($0.rounded()))%" } ?? (data == nil ? "…" : "—")
-        percent.textColor = value.map { $0 < 20 ? MenuQuotaBar.color(for:$0) : .labelColor } ?? .secondaryLabelColor
-        toolTip = data?["error"] as? String ?? (value == nil ? (data == nil ? "等待读取" : "暂无数据") : "剩余 " + percent.stringValue)
+        percent.stringValue = "\(Int(value.rounded()))%"
+        percent.textColor = value < 20 ? MenuQuotaBar.color(for:value) : .labelColor
+        toolTip = error ?? "剩余 " + percent.stringValue
     }
 
     func updateCountdown(now:Date = Date()) {
@@ -1177,8 +1231,8 @@ extension Settings: NSMenuDelegate {
         let timer = Timer(fire:Date().addingTimeInterval(1),interval:1,repeats:true) { [weak self] _ in
             guard let self else { return }
             let now = Date()
-            for meters in self.menuQuotas.values {
-                meters.forEach { $0.updateCountdown(now:now) }
+            for group in self.menuQuotas.values {
+                group.meters.forEach { $0.updateCountdown(now:now) }
             }
             self.loadQuotas()
         }
@@ -1222,10 +1276,6 @@ extension Settings: NSMenuDelegate {
         if alert.runModal() == .alertFirstButtonReturn { accounts("switch",["id":id]) }
     }
 
-    private func updateMenuQuota(_ id:String) {
-        menuQuotas[id]?.forEach { $0.update(quotas[id]) }
-    }
-
     private func populateAccountMenu(_ error:String? = nil, refreshing:Bool = false) {
         guard let menu = openAccountMenu else { return }
         while let first = menu.items.first, !first.isSeparatorItem { menu.removeItem(at:0) }
@@ -1255,11 +1305,10 @@ extension Settings: NSMenuDelegate {
                 hint.frame = NSRect(x:14,y:25,width:158,height:18)
                 view.addSubview(hint)
             } else {
-                let meters = [MenuQuotaView("5 小时",key:"fiveHour",x:14),
-                              MenuQuotaView("周",key:"weekly",x:108)]
-                meters.forEach { view.addSubview($0) }
-                menuQuotas[id] = meters
-                updateMenuQuota(id)
+                let group = MenuQuotaGroup(frame:NSRect(x:14,y:8,width:174,height:51))
+                view.addSubview(group)
+                menuQuotas[id] = group
+                group.update(quotas[id] ?? QuotaSnapshot())
             }
             if active && !pending && !needsLogin {
                 let badge = label("● 当前",12,.semibold,.systemGreen)
