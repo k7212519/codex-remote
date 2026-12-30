@@ -11,6 +11,7 @@ const navigation = [...document.querySelectorAll('nav [data-go]')];
 function showPage(id) {
   const selected = navigation.find(button => button.dataset.go === id);
   if (!selected) return;
+  if (id !== 'home') setAddingDevice(false);
   for (const page of pages) page.hidden = page.id !== id;
   for (const button of navigation) button.removeAttribute('aria-current');
   selected.setAttribute('aria-current', 'page');
@@ -68,10 +69,27 @@ function qr(id, text) {
   q.make();
   $(id).innerHTML = q.createSvgTag(4, 16);
 }
-function hide() {
+let deviceCount = 0;
+function setAddingDevice(expanded) {
+  $('pairedSummary').hidden = !deviceCount;
+  $('pairTitle').hidden = !!deviceCount;
+  $('pairGuide').hidden = !!deviceCount && !expanded;
+  $('addDevice').setAttribute('aria-expanded', String(expanded));
+  $('addDevice').classList.toggle('primary', !expanded);
+  $('addDevice').textContent = expanded ? '收起' : '添加设备';
+}
+$('addDevice').onclick = () => {
+  const expand = $('pairGuide').hidden;
+  setAddingDevice(expand);
+  if (expand && until <= Date.now()) run(() => pair());
+};
+
+function clearCode(action = '生成配对码', message = '') {
   until = 0;
   $('pin').textContent = '';
-  $('expires').textContent = '';
+  $('expires').textContent = message;
+  $('rotate').hidden = !action;
+  $('rotate').replaceChildren(symbol('scan'), action);
 }
 async function update(init = false, refresh = false) {
   const rev = ++revision,
@@ -112,24 +130,29 @@ async function update(init = false, refresh = false) {
   $('authSummary').textContent = enabled ? '已开启' : '未开启';
   $('scheme').textContent = s.webTls?.enabled ? 'HTTPS' : 'HTTP';
   $('deviceHint').hidden = !g.devices.length;
-  $('deviceTitle').textContent = g.devices.length ? '已配对 ' + g.devices.length + ' 台设备' : '设备列表';
+  const paired = g.devices.length ? '已配对 ' + g.devices.length + ' 台设备' : '';
+  $('deviceTitle').textContent = paired || '设备列表';
+  $('pairedCount').querySelector('span').textContent = paired;
+  if (init || deviceCount !== g.devices.length) {
+    const expanded = g.devices.length < deviceCount && g.devices.length > 0 && !$('pairGuide').hidden;
+    deviceCount = g.devices.length;
+    setAddingDevice(expanded);
+  }
   $('state').className = g.running ? 'on' : '';
   $('live').hidden = !g.running;
-  if (g.running && !g.pinAvailable && $('pin').textContent) {
-    hide();
-    $('expires').textContent = '配对码已使用，请为其他设备生成新码';
+  if (g.running && !g.pinAvailable && until) {
+    if (until <= Date.now()) tick();
+    else clearCode();
   }
   $('start').textContent = g.running ? '应用设置并生成新码' : '启用局域网访问';
   if (g.running && g.webAddress) {
     const link = g.pairingURL || g.webAddress;
     if ($('qr').dataset.link !== link) {
       $('qr').dataset.link = link;
-      $('fingerprint').textContent = g.fingerprint ? '指纹 ' + g.fingerprint.slice(0,8) + '…' + g.fingerprint.slice(-8) : '';
-      $('fingerprint').title = g.fingerprint || '';
       $('url').textContent = g.webAddress;
       qr('qr', link);
     }
-  } else hide();
+  } else clearCode();
   $('desktop').textContent =
     g.chats.some((c) => c.appServer) ? '已直连 Codex 运行时' :
     g.chats.some((c) => c.macRun) ? 'Mac 正在实时执行手机任务' :
@@ -187,20 +210,27 @@ async function run(fn) {
   }
 }
 async function pair(config) {
-  hide();
-  const p = await call('pairing', { mode: 'existing', rotate: true, apply: !!config, config });
-  until = Date.parse(p.expiresAt);
-  $('pin').textContent = p.pin;
-  if (config) showPage('home');
+  clearCode('', '正在生成配对码…');
+  try {
+    const p = await call('pairing', { mode: 'existing', rotate: true, apply: !!config, config });
+    until = Date.parse(p.expiresAt);
+    if (!p.pin || !Number.isFinite(until)) throw Error('未获取到配对码，请重试。');
+    $('pin').textContent = p.pin;
+  } catch (error) {
+    clearCode('重试');
+    throw error;
+  }
+  if (config) {
+    showPage('home');
+    if (deviceCount) setAddingDevice(true);
+  }
   tick();
 }
 function tick() {
   if (!until) return;
   const seconds = Math.ceil((until - Date.now()) / 1000);
-  if (seconds <= 0) hide();
-  else
-    $('expires').textContent =
-      '有效期剩余 ' + seconds + ' 秒' + ($('pin').textContent ? ' · 使用一次后失效' : '');
+  if (seconds <= 0) clearCode('重新生成', '配对码已过期');
+  else $('expires').textContent = '剩余 ' + seconds + ' 秒 · 仅限一次';
 }
 $('settings').onsubmit = (e) => {
   e.preventDefault();
@@ -245,7 +275,7 @@ $('tlsForm').onsubmit = event => {
     const enabled = $('tlsEnabled').checked;
     try {
       await call('web-tls', {enabled, cert:$('cert').value.trim(), key:$('key').value.trim(), domain:$('domain').value.trim()});
-      hide();
+      clearCode();
       tlsFields(false);
       $('tlsResult').textContent = '已应用。更换协议或域名后，请用新地址重新配对。';
     } catch (e) {
@@ -284,7 +314,7 @@ $('passwordForm').onsubmit = e => {
     }
     try {
       await call('password', check ? {action:'set', password, origin:$('publicOrigin').value.trim()} : {action:'disable'});
-      hide();
+      clearCode();
       if ($('publicOrigin').value && check) $('publicOrigin').value = $('publicOrigin').value.trim();
       $('passwordResult').textContent = check
         ? (enabled ? '密码已更新，请在已配对的设备上重新登录。' : '已开启。已配对设备下次连接需要输入密码。')

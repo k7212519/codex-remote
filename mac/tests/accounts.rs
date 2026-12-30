@@ -26,6 +26,7 @@ impl Manager {
             .env("HOME", std::env::var_os("HOME").unwrap())
             .env("CODEX_HOME", home)
             .env("PATH", "/bin:/usr/bin")
+            .current_dir(root)
             .arg("--data")
             .arg(root)
             .spawn()
@@ -360,5 +361,230 @@ done
     );
     assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 7);
     assert_eq!(fs::read_dir(&credentials).unwrap().count(), 0);
+    m.stop();
+}
+
+#[test]
+fn auto_continue_only_after_confirmed_recovery() {
+    exercise_auto_continue(false, false);
+    exercise_auto_continue(true, false);
+}
+
+#[test]
+fn auto_continue_lost_receipt_does_not_send_twice() {
+    exercise_auto_continue(true, true);
+}
+
+fn exercise_auto_continue(background: bool, lose_receipt: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("manager");
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("Mock.app/Contents/MacOS/codex");
+    let bridge = root.join("mac/window-bridge");
+    for path in [bridge.parent().unwrap(), &home, bin.parent().unwrap()] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(home.join("auth.json"), auth("one").to_string()).unwrap();
+    fs::write(
+        root.join("config.local.json"),
+        json!({"codexBinary":bin}).to_string(),
+    )
+    .unwrap();
+    fs::write(&bin,r#"#!/bin/sh
+set -eu
+n=0
+while IFS= read -r request; do
+  case "$request" in
+    *'"method":"initialize"'*) r='{}';;
+    *'"method":"initialized"'*) continue;;
+    *'"method":"thread/list"'*)
+      now=$(date +%s)
+      indexed=$now
+      if test -f multiple; then indexed=$((now-3600)); fi
+      chat='{"id":"chat","originator":null,"source":"vscode","modelProvider":"openai","name":"fixture","updatedAt":'"$indexed"'}'
+      busy='{"id":"busy","originator":"codex_work_desktop","source":"vscode","modelProvider":"openai","name":"busy","updatedAt":'"$now"'}'
+      other='{"id":"other","originator":null,"source":"vscode","modelProvider":"openai","updatedAt":'"$now"'}'
+      case "$request" in
+        *'"includedThreadIds":["busy"]'*) r='{"data":['"$busy"']}';;
+        *'"includedThreadIds":'*|*'"searchTerm":'*) r='{"data":['"$chat"']}';;
+        *) if test -f multiple; then r='{"data":['"$busy,$other,$chat"']}'; else r='{"data":['"$chat"']}'; fi;;
+      esac;;
+    *'"method":"thread/read"'*)
+      case "$request" in
+        *'"threadId":"chat"'*) r='{"thread":{"id":"chat","originator":"Codex Desktop","source":"vscode","modelProvider":"openai"}}';;
+        *) r='{"thread":{"id":"other","originator":"other","source":"vscode","modelProvider":"openai"}}';;
+      esac;;
+    *'"method":"thread/turns/list"'*)
+      older=''
+      case "$request" in
+        *'"itemsView":"summary"'*'"limit":16'*) older=',{"id":"prior","status":"interrupted","items":[{"type":"userMessage","content":[{"type":"text","text":"secret-prompt"}]}]}';;
+      esac
+      r='{"data":[{"id":"turn","status":"failed","completedAt":'"$(cat "$0.end")"',"error":{"codexErrorInfo":"usageLimitExceeded"},"items":[]}'"$older"']}';;
+    *'"method":"thread/queue/list"'*'"threadId":"busy"'*)
+      r='{"data":[{"id":"queued"}]}';;
+    *'"method":"thread/queue/list"'*)
+      if test -f queued; then r='{"data":[{"id":"queued"}]}'; else r='{"data":[]}'; fi;;
+    *'"method":"thread/resume"'*)
+      test "$request" = '{"id":2,"method":"thread/resume","params":{"excludeTurns":true,"threadId":"chat"}}'
+      if test -f denied; then
+        echo '{"id":2,"error":{"code":-32600,"message":"unsupported"}}'
+        continue
+      fi
+      if ! test -f background; then
+        echo '{"id":2,"error":{"code":-32600,"message":"thread chat already has an active writer"}}'
+        continue
+      fi
+      if test -f changed; then status=active; else status=idle; fi
+      r='{"modelProvider":"openai","thread":{"id":"chat","canAcceptDirectInput":true,"status":{"type":"'"$status"'"}}}';;
+    *'"method":"turn/start"'*)
+      case "$request" in
+        *'"input":[{"text":"continue","type":"text"}],"threadId":"chat"'*) ;;
+        *) exit 1;;
+      esac
+      echo continue >> sent
+      if test -f lose-receipt; then exit 1; fi
+      echo '{"id":4,"result":{"turn":{"id":"next","status":"inProgress"}}}'
+      sleep 0.08
+      echo '{"method":"turn/completed","params":{"threadId":"chat","turn":{"id":"next","status":"completed"}}}'
+      echo done > completed
+      continue;;
+    *'"method":"account/rateLimits/read"'*)
+      r='{"accountId":"one","rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300}},"ordinaryUsageAllowed":'"$(cat "$0.allowed")"'}';;
+    *) exit 1;;
+  esac
+  n=$((n+1))
+  echo "{\"id\":$n,\"result\":$r}"
+done
+"#).unwrap();
+    fs::write(
+        &bridge,
+        r#"#!/bin/sh
+test "$1" = --auto-continue || exit 1
+read -r request
+echo invoked >> window-calls
+if test -f queue-race; then touch queued; fi
+case "$request" in
+ *'"anchors":["secret-prompt"]'*'"title":"fixture"'*) ;;
+ *) exit 1;;
+esac
+echo '{"state":"connected","draft":'$(cat draft)',"busy":false}'
+if read -r command && test "$command" = '{"message":"continue"}'; then
+  if test -f user-active; then echo '{"state":"userActive"}'; exit 0; fi
+  echo continue >> sent
+  echo '{"state":"sent"}'
+fi
+"#,
+    )
+    .unwrap();
+    for path in [&bin, &bridge] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let read = json!({"action":"autoContinue"});
+    let enable = json!({"action":"autoContinue","enabled":true});
+    let m = Manager::start(&root, &home);
+    assert_eq!(m.post("accounts", "token", enable.clone()).0, 401);
+    assert_eq!(m.accounts(read.clone())["enabled"], false);
+    fs::write(bin.with_extension("end"), "1").unwrap();
+    assert_eq!(m.accounts(enable)["enabled"], true);
+    m.stop();
+    std::thread::sleep(Duration::from_millis(1050));
+    fs::write(
+        bin.with_extension("end"),
+        chrono::Utc::now().timestamp().to_string(),
+    )
+    .unwrap();
+    let run = |allowed: &str, draft: bool, expected: &str| {
+        fs::write(bin.with_extension("allowed"), allowed).unwrap();
+        fs::write(root.join("draft"), draft.to_string()).unwrap();
+        let m = Manager::start(&root, &home);
+        let mut status = Value::Null;
+        for _ in 0..100 {
+            status = m.accounts(read.clone());
+            if status["message"] != "" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(status["message"], expected);
+        if root.join("multiple").exists() {
+            let pending = if expected == "等待额度恢复" {
+                2
+            } else {
+                1
+            };
+            assert_eq!(status["pending"], pending);
+        }
+        if expected.starts_with("已在后台") {
+            for _ in 0..100 {
+                if root.join("completed").exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(root.join("completed").exists());
+        }
+        m.stop();
+    };
+    fs::write(home.join("auth.json"), auth("other").to_string()).unwrap();
+    run("true", false, "账号已切换，请重新开启自动继续");
+    fs::write(home.join("auth.json"), auth("one").to_string()).unwrap();
+    run("false", false, "等待额度恢复");
+    run("null", false, "暂时无法核实额度，将自动重试");
+    fs::write(root.join("queued"), "").unwrap();
+    run("true", true, "等待原对话的消息队列清空");
+    fs::remove_file(root.join("queued")).unwrap();
+    fs::write(root.join("denied"), "").unwrap();
+    run("true", false, "暂时无法恢复会话，将自动重试");
+    assert!(!root.join("window-calls").exists());
+    fs::remove_file(root.join("denied")).unwrap();
+    if background {
+        fs::write(root.join("background"), "").unwrap();
+        fs::write(root.join("changed"), "").unwrap();
+        run("true", true, "会话状态已变化，等待重新检查");
+        fs::remove_file(root.join("changed")).unwrap();
+        assert!(!root.join("sent").exists());
+        if lose_receipt {
+            fs::write(root.join("lose-receipt"), "").unwrap();
+            run("true", true, "未确认发送结果，请在原对话核对");
+        } else {
+            run(
+                "true",
+                true,
+                "已在后台发送 continue，请保持 Codex Remote 运行",
+            );
+        }
+        assert!(!root.join("window-calls").exists());
+    } else {
+        fs::write(root.join("queue-race"), "").unwrap();
+        run("true", false, "等待原对话的消息队列清空");
+        fs::remove_file(root.join("queued")).unwrap();
+        fs::remove_file(root.join("queue-race")).unwrap();
+        run("true", true, "等待原对话空闲且无草稿");
+        assert!(!root.join("sent").exists());
+        fs::write(root.join("user-active"), "").unwrap();
+        run("true", false, "会话状态已变化，等待重新检查");
+        fs::remove_file(root.join("user-active")).unwrap();
+        assert!(!root.join("sent").exists());
+        // A second window with a queue must not block a failed automatic
+        // follow-up whose user message is in a previous turn. A third chat
+        // belongs to a different client and must never become pending.
+        fs::write(root.join("multiple"), "").unwrap();
+        run("false", false, "等待额度恢复");
+        run("true", false, "已向原对话发送 continue");
+        run("true", false, "等待原对话的消息队列清空");
+        fs::remove_file(root.join("multiple")).unwrap();
+    }
+    run("true", false, "正在监测额度耗尽的任务");
+    assert_eq!(fs::read_to_string(root.join("sent")).unwrap(), "continue\n");
+    let saved = fs::read_to_string(root.join("auto-continue.local.json")).unwrap();
+    assert!(!saved.contains("secret-"));
+    let m = Manager::start(&root, &home);
+    assert_eq!(
+        m.accounts(json!({"action":"autoContinue","enabled":false}))["enabled"],
+        false
+    );
+    m.stop();
+    let m = Manager::start(&root, &home);
+    assert_eq!(m.accounts(read)["enabled"], false);
     m.stop();
 }

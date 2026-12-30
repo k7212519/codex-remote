@@ -25,7 +25,7 @@ fi
 tar --exclude=mac/target -cf - mac web LICENSE scripts/read-activity-macos.swift scripts/dismiss-answered-macos.swift | (cd "$work" && tar -xf -)
 cd "$work"
 cargo test --manifest-path mac/Cargo.toml --locked
-swiftc -parse-as-library mac/Settings.swift mac/tests/SettingsSmoke.swift -o SettingsSmoke
+swiftc -parse-as-library mac/Preferences.swift mac/Settings.swift mac/tests/SettingsSmoke.swift -o SettingsSmoke
 ./SettingsSmoke
 app=$(cargo run --manifest-path mac/Cargo.toml --locked --bin package)
 ditto -x -k "$app.zip" extracted

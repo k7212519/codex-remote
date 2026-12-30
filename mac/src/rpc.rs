@@ -68,6 +68,28 @@ impl Client {
         Ok(value)
     }
     pub async fn request(&mut self, method: &str, params: Value) -> Api<Value> {
+        self.exchange(method, params, None)
+            .await?
+            .ok_or_else(offline)
+    }
+
+    // Only an explicit writer conflict permits trying the owner's window.
+    // Never translate permission, configuration or protocol errors into one.
+    pub async fn resume_if_free(&mut self, id: &str) -> Api<Option<Value>> {
+        self.exchange(
+            "thread/resume",
+            json!({"threadId":id,"excludeTurns":true}),
+            Some(id),
+        )
+        .await
+    }
+
+    async fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        resume_id: Option<&str>,
+    ) -> Api<Option<Value>> {
         self.seq += 1;
         timeout(Duration::from_secs(24), async {
             self.send(json!({"id":self.seq,"method":method,"params":params}))
@@ -78,9 +100,16 @@ impl Client {
                     continue;
                 }
                 if v.get("error").is_some() {
+                    if let Some(id) = resume_id
+                        && v["error"]["code"] == -32600
+                        && v["error"]["message"]
+                            == format!("thread {id} already has an active writer")
+                    {
+                        return Ok(None);
+                    }
                     return Err(err(409, "桌面拒绝请求，请检查会话归属和状态"));
                 }
-                return Ok(v["result"].take());
+                return Ok(Some(v["result"].take()));
             }
         })
         .await

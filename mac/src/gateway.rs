@@ -722,6 +722,7 @@ done
             foreground: true,
             active: Default::default(),
             accounts: Default::default(),
+            continuation: Default::default(),
             events: Default::default(),
             shutdown: Notify::new(),
         };

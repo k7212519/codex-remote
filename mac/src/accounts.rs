@@ -1,4 +1,5 @@
 // Local manager only. The paired gateway has no route to this module.
+pub(crate) mod continuation;
 mod credentials;
 mod quota;
 mod store;
@@ -175,6 +176,9 @@ fn targets(input: &Value, vault: &Vault) -> Api<Vec<String>> {
 }
 
 pub(crate) async fn handle(app: &Arc<App>, input: Value) -> Api<Value> {
+    if input["action"] == "autoContinue" {
+        return app.continuation.settings(&app.root, &input).await;
+    }
     let mut state = app.accounts.lock().await;
     let home = desktop_home()?;
     let mut vault = Vault::load(&app.root)?;

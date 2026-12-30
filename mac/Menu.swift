@@ -42,7 +42,6 @@ private final class WindowDragArea: NSView {
 }
 
 final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let openMainTitle = "打开主界面"
     var item: NSStatusItem!
     var window: NSWindow!
     var panel: Settings!
@@ -64,45 +63,60 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return menu
         }
         let app = submenu("Codex Remote")
-        app.addItem(withTitle: "关于 Codex Remote", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: tr("关于 Codex Remote","About Codex Remote"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: openMainTitle, action: #selector(overview), keyEquivalent: ",").target = self
+        app.addItem(withTitle: tr("设置…","Settings…"), action: #selector(preferences), keyEquivalent: ",").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: "隐藏 Codex Remote", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "退出 Codex Remote", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        let edit = submenu("编辑")
-        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        app.addItem(withTitle: tr("隐藏 Codex Remote","Hide Codex Remote"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: tr("退出 Codex Remote","Quit Codex Remote"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let edit = submenu(tr("编辑","Edit"))
+        edit.addItem(withTitle: tr("撤销","Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: tr("重做","Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        let windows = submenu("窗口")
-        windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        windows.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        windows.addItem(withTitle: "显示主窗口", action: #selector(show), keyEquivalent: "1").target = self
+        edit.addItem(withTitle: tr("剪切","Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: tr("拷贝","Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: tr("粘贴","Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: tr("全选","Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let windows = submenu(tr("窗口","Window"))
+        windows.addItem(withTitle: tr("最小化","Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: tr("关闭窗口","Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windows.addItem(withTitle: tr("显示主窗口","Show Main Window"), action: #selector(show), keyEquivalent: "1").target = self
         NSApp.mainMenu = bar
         NSApp.windowsMenu = windows
     }
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func installMenus() {
         installMainMenu()
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = connectionSymbol()
-        item.button?.toolTip = "Codex Remote"
-        let menu = NSMenu()
+        let menu = item.menu ?? NSMenu()
+        let existing = menu.items
+        menu.removeAllItems()
+        menu.addItem(.separator())
+        menu.addItem(panel.autoContinueMenuItem())
+        menu.addItem(.separator())
         let style = NSImage.SymbolConfiguration(pointSize: 15, weight: .bold)
         func addItem(_ title: String, _ icon: String, _ action: Selector, key: String = "") {
-            let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            // Keep the same item while a direct launch is waiting for ChatGPT to quit.
+            let entry = existing.first { $0.action == action } ?? NSMenuItem(title: title, action: action, keyEquivalent: key)
+            entry.title = title
+            menu.addItem(entry)
             entry.target = self
             entry.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?.withSymbolConfiguration(style)
         }
-        addItem(openMainTitle, "dot.radiowaves.left.and.right", #selector(overview), key: ",")
-        addItem("以协议直连启动 ChatGPT…", "bolt.horizontal.circle", #selector(directLaunch(_:)))
-        addItem("授权窗口辅助同步…", "arrow.triangle.2.circlepath", #selector(authorize))
+        addItem(tr("打开主界面","Open Main Window"), "dot.radiowaves.left.and.right", #selector(overview))
+        addItem(tr("设置…","Settings…"), "gearshape", #selector(preferences), key: ",")
+        let directTitle = waitingForExit != nil ? tr("取消等待 ChatGPT 退出","Cancel Waiting for ChatGPT to Quit") :
+            preparingDesktop ? tr("正在准备协议直连…","Preparing Direct Connection…") : tr("以协议直连启动 ChatGPT…","Launch ChatGPT with Direct Connection…")
+        addItem(directTitle, "bolt.horizontal.circle", #selector(directLaunch(_:)))
+        addItem(tr("授权窗口辅助同步…","Allow Window Sync…"), "arrow.triangle.2.circlepath", #selector(authorize))
         menu.addItem(.separator())
-        addItem("退出 Codex Remote", "power", #selector(quit), key: "q")
+        addItem(tr("退出 Codex Remote","Quit Codex Remote"), "power", #selector(quit), key: "q")
 
+        menu.delegate = panel
+        item.menu = menu
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = connectionSymbol()
+        item.button?.toolTip = "Codex Remote"
         window = NSWindow(contentRect:NSRect(x:0,y:0,width:890,height:604),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title = "Codex Remote"
         window.delegate = self
@@ -116,9 +130,7 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel = Settings(frame:content.bounds)
         panel.autoresizingMask = [.width,.height]
         panel.owner = self
-        menu.insertItem(.separator(), at: 0)
-        menu.delegate = panel
-        item.menu = menu
+        installMenus()
         content.addSubview(panel)
         let dragArea = WindowDragArea(frame: NSRect(
             x: 8, y: content.bounds.maxY - 80, width: content.bounds.width - 16, height: 72
@@ -153,7 +165,7 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self,self.window.isVisible else{return}
                 self.panel.refresh()
             }
-            show()
+            if AppPreferences.showAtLaunch && !window.isVisible { overview() }
             return
         }
         attempts += 1
@@ -161,7 +173,7 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline:.now()+0.12){self.connect()}
     }
     func call(_ route:String,_ body:Object? = nil,_ completion:@escaping (Object)->Void) {
-        guard !token.isEmpty,let url=URL(string:origin+"/api/"+route) else{completion(["error":"正在连接本机服务"]);return}
+        guard !token.isEmpty,let url=URL(string:origin+"/api/"+route) else{completion(["error":tr("正在连接本机服务","Connecting to local service")]);return}
         var req=URLRequest(url:url)
         req.setValue("Bearer "+(route=="accounts" ? accountsToken : token),forHTTPHeaderField:"Authorization")
         if let body {
@@ -172,7 +184,7 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
         session.dataTask(with:req){data,response,error in
             let value=data.flatMap{try? JSONSerialization.jsonObject(with:$0) as? Object}
             // Deliver account updates while AppKit tracks the open status menu.
-            let reply = value ?? ["error":"连接服务暂时不可用"]
+            let reply = value ?? ["error":tr("连接服务暂时不可用","Connection service unavailable")]
             if route == "accounts" {
                 RunLoop.main.perform(inModes: [.common]) { completion(reply) }
             } else {
@@ -182,8 +194,8 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func fail(){
         let alert=NSAlert()
-        alert.messageText="远程连接启动失败"
-        alert.informativeText="请检查管理端口或是否已有旧版在运行。"
+        alert.messageText=tr("远程连接启动失败","Could not start Codex Remote")
+        alert.informativeText=tr("请检查管理端口或是否已有旧版在运行。","Check the management port and whether another copy is running.")
         alert.enableButtonHover()
         alert.runModal()
         quit()
@@ -201,15 +213,25 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps:true)
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        show()
+        if window.isVisible || window.isMiniaturized { show() } else { overview() }
         return false
     }
-    @objc func overview(){show();panel.go(0)}
+    @objc func overview() {
+        show()
+        panel.go(AppPreferences.startPage)
+    }
+    @objc func preferences() {
+        show()
+        panel.go(AppPreferences.settingsPage)
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        panel?.refreshLoginItem()
+    }
     @objc func authorize(){
         if AXIsProcessTrusted() {
             let alert=NSAlert()
-            alert.messageText="已获辅助功能权限"
-            alert.informativeText="在手机列表点选聊天即可切换 Mac 窗口。发送前请保持电脑输入框为空。"
+            alert.messageText=tr("已获辅助功能权限","Accessibility access granted")
+            alert.informativeText=tr("在手机列表点选聊天即可切换 Mac 窗口。发送前请保持电脑输入框为空。","Select a chat on your phone to switch windows on your Mac. Clear the Mac input field before sending.")
             alert.enableButtonHover()
             alert.runModal()
         } else {
@@ -234,7 +256,7 @@ final class Menu: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let app=NSApplication.shared
         let delegate=Menu()
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(AppPreferences.showAtLaunch ? .regular : .accessory)
         app.delegate=delegate
         withExtendedLifetime(delegate){app.run()}
     }

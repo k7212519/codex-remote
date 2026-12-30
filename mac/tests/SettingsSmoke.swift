@@ -1,7 +1,23 @@
 // In-memory manager so exercising all controls never touches the user's LAN.
 import AppKit
+import ServiceManagement
+
+final class TestLoginItem: LoginItem {
+    var status: SMAppService.Status = .notFound
+    var failRegistration = false
+    func register() throws {
+        if failRegistration { throw CocoaError(.fileWriteNoPermission) }
+        status = .enabled
+    }
+    func unregister() throws { status = .notRegistered }
+}
 typealias Object = [String:Any]
 final class Menu {
+    func installMenus() {}
+    func show() {}
+    var autoEnabled = false
+    var delayAutoRead = false
+    var delayedAutoRead: (() -> Void)?
     var switches = [String]()
     var wakes = [String]()
     var restarts = 0
@@ -23,18 +39,39 @@ final class Menu {
     var quotaOverrides = [String:Object]()
     var remaining = 82.0
     var running=false
+    var pinAvailable=false
+    var pinLifetime: TimeInterval = 300
+    var failPairing = false
+    var delayNextStatus = false
+    var delayedStatus: (() -> Void)?
+    var devices=[Object]()
+    let pairingURL="http://192.168.0.1:47832/#remote=192.168.0.1:9443&sha256="+String(repeating:"a",count:64)
     var routes=[String]()
     func call(_ route:String,_ completion:@escaping(Object)->Void){
-        completion(["gateway":["running":running,"pinAvailable":running,
+        let snapshot: Object = ["gateway":["running":running,"pinAvailable":pinAvailable,
             "webAddress":"http://192.168.0.1:47832",
-            "pairingURL":"http://192.168.0.1:47832/#remote=192.168.0.1:9443&sha256="+String(repeating:"a",count:64),
-            "fingerprint":String(repeating:"a",count:64),"devices":[["name":"测试设备","id":"fixture"]]],
+            "pairingURL":pairingURL,
+            "fingerprint":String(repeating:"a",count:64),"devices":devices],
             "addresses":[["name":"en0","address":"192.168.0.1"]],
-            "version":"test"])
+            "version":"test"]
+        if delayNextStatus {
+            delayNextStatus = false
+            delayedStatus = { completion(snapshot) }
+        } else {
+            completion(snapshot)
+        }
     }
     func call(_ route:String,_ input:Object,_ completion:@escaping(Object)->Void){
         if route=="accounts" {
-            if input["action"] as? String == "switch" {
+            if input["action"] as? String == "autoContinue" {
+                if let enabled = input["enabled"] as? Bool { autoEnabled = enabled }
+                let snapshot: Object = ["enabled":autoEnabled,"message":"等待额度恢复","pending":1]
+                if delayAutoRead && input["enabled"] == nil {
+                    delayedAutoRead = { completion(snapshot) }
+                } else {
+                    completion(snapshot)
+                }
+            } else if input["action"] as? String == "switch" {
                 let id = input["id"] as! String
                 switches.append(id)
                 var rows = accounts
@@ -66,15 +103,23 @@ final class Menu {
             return
         }
         routes.append(route)
-        if route=="pairing"{running=true}
+        if route=="pairing" {
+            if failPairing { completion(["error":"生成失败"]); return }
+            running=true
+            pinAvailable = pinLifetime > 0
+        }
+        if route=="revoke" { devices.removeAll { $0["id"] as? String == input["id"] as? String } }
         if route=="stop"{running=false}
-        completion(["pin":"00000000","expiresAt":ISO8601DateFormatter().string(from:Date().addingTimeInterval(300))])
+        completion(["pin":"00000000","expiresAt":ISO8601DateFormatter().string(from:Date().addingTimeInterval(pinLifetime))])
     }
 }
 @main enum SettingsSmoke {
     static func views(_ v:NSView)->[NSView]{[v]+v.subviews.flatMap(views)}
     static func main(){
         _=NSApplication.shared
+        let suite = "SettingsSmoke." + UUID().uuidString
+        AppPreferences.defaults = UserDefaults(suiteName: suite)!
+        defer { AppPreferences.defaults.removePersistentDomain(forName: suite) }
         let menu=Menu()
         let reply:Object = ["rows":menu.accounts]
         precondition(Settings.completedSwitch("switch",["id":"mock"],reply))
@@ -87,12 +132,19 @@ final class Menu {
         window.contentView!.addSubview(panel)
         window.setFrameOrigin(NSPoint(x:-3000,y:0))
         panel.owner=menu
+        let login = TestLoginItem()
+        panel.loginItem = login
         let thresholds: [(Double,NSColor)] = [(0,.systemRed),(4.99,.systemRed),(5,.systemOrange),
             (19.99,.systemOrange),(20,.systemGreen),(100,.systemGreen)]
         for (remaining,color) in thresholds {
             precondition(MenuQuotaBar.color(for:remaining) == color)
         }
         let status = NSMenu()
+        status.addItem(.separator())
+        let autoItem = panel.autoContinueMenuItem()
+        status.addItem(autoItem)
+        let quickAuto = autoItem.view!.subviews.compactMap { $0 as? NSSwitch }.first!
+        precondition(!quickAuto.isEnabled && quickAuto.frame.width > 0 && quickAuto.frame.height > 0)
         status.addItem(.separator())
         status.addItem(withTitle:"打开主界面", action:nil, keyEquivalent:"")
         for opening in 1...2 {
@@ -101,7 +153,9 @@ final class Menu {
                 menu.remaining = 77
             }
             panel.menuWillOpen(status)
-            precondition(status.items.count == 4 && status.items[2].isSeparatorItem)
+            precondition(status.items.count == 6 && status.items[2].isSeparatorItem && status.items[3] === autoItem)
+            precondition(quickAuto.isEnabled && quickAuto.state == .off)
+            precondition(quickAuto.accessibilityLabel() == "额度恢复后自动继续任务")
             let entries = status.items.compactMap { $0.view }.flatMap(views)
             let text = entries.compactMap { ($0 as? NSTextField)?.stringValue }
             precondition(text.contains("● 当前"))
@@ -117,7 +171,7 @@ final class Menu {
             for (meter,reset) in zip(meters,resets) {
                 precondition(meter.superview === reset.superview && reset.frame.maxY <= meter.frame.minY)
             }
-            for item in status.items.compactMap({ $0.view }) {
+            for item in status.items.prefix(2).compactMap({ $0.view }) {
                 precondition(item.frame.width < 300 && item.frame.height > 52)
                 let action = item.subviews.first { $0 is NSButton || ($0 as? NSTextField)?.stringValue == "● 当前" }!
                 for meter in views(item).compactMap({ $0 as? NSProgressIndicator }) {
@@ -175,10 +229,91 @@ final class Menu {
         click("前往局域网设置")
         click("▸ 高级设置")
         click("启用局域网访问")
-        click("生成配对码")
-        precondition(views(panel).compactMap { $0 as? NSButton }.filter { $0.title.contains("生成") }.map { $0.title } == ["生成配对码"])
-        click("配对设备")
+        func checkConnectionFits() {
+            panel.layoutSubtreeIfNeeded()
+            let scroll = panel.subviews.compactMap { $0 as? NSScrollView }.first!
+            precondition(scroll.documentView!.frame.height <= scroll.contentSize.height)
+            let stop = views(panel).compactMap { $0 as? NSButton }.first { $0.title == "停止服务" }!
+            precondition(scroll.contentView.bounds.contains(stop.convert(stop.bounds,to:scroll.contentView)))
+        }
+        checkConnectionFits()
+        func codeButtons() -> [String] {
+            views(panel).compactMap { ($0 as? NSButton)?.title }.filter { $0.contains("生成") || $0 == "重试" }
+        }
+        precondition(codeButtons().isEmpty)
+        func pairedLinks() -> [String] {
+            views(panel).compactMap { ($0 as? NSButton)?.accessibilityLabel() }.filter { $0.hasPrefix("已配对 ") }
+        }
+        func checkGuide(_ visible: Bool) {
+            let buttons = views(panel).compactMap { ($0 as? NSButton)?.title }
+            precondition(texts(panel).contains("在手机上输入八位配对码") == visible)
+            precondition(views(panel).contains { $0.accessibilityLabel() == "手机配对二维码" } == visible)
+            precondition(buttons.contains("添加设备") == !visible)
+            precondition(buttons.contains("收起") == (visible && !menu.devices.isEmpty))
+        }
+        checkGuide(true)
+        precondition(pairedLinks().isEmpty && texts(panel).contains("00000000"))
+        precondition(!texts(panel).contains { $0.contains("指纹") })
+        let qr = views(panel).compactMap { $0 as? NSImageView }.first { $0.accessibilityLabel() == "手机配对二维码" }!
+        precondition(qr.bounds.width < 164 && qr.bounds.width == qr.bounds.height)
+        let capture = qr.bitmapImageRepForCachingDisplay(in: qr.bounds)!
+        qr.cacheDisplay(in: qr.bounds, to: capture)
+        let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: nil)!
+        let decoded = detector.features(in: CIImage(bitmapImageRep: capture)!).first as? CIQRCodeFeature
+        precondition(decoded?.messageString == menu.pairingURL)
+        menu.devices = [["name":"测试设备","id":"fixture"]]
+        menu.pinAvailable = false
+        panel.refresh()
+        precondition(pairedLinks() == ["已配对 1 台设备"] && !texts(panel).contains("00000000"))
+        checkGuide(false)
+        // A poll that predates the button press can finish after the code is issued.
+        menu.delayNextStatus = true
+        panel.refresh()
+        click("添加设备")
+        menu.delayedStatus!()
+        menu.delayedStatus = nil
+        panel.refresh()
+        checkGuide(true)
+        precondition(texts(panel).contains("00000000") && codeButtons().isEmpty)
+        precondition(menu.routes == ["pairing","pairing"])
+        checkConnectionFits()
+        click("收起")
+        checkGuide(false)
+        precondition(!texts(panel).contains("00000000"))
+        click("添加设备")
+        precondition(texts(panel).contains("00000000") && codeButtons().isEmpty)
+        precondition(menu.routes == ["pairing","pairing"])
+        menu.pinAvailable = false
+        menu.devices.append(["name":"另一台设备","id":"second","recentlyOnline":true])
+        panel.refresh()
+        checkGuide(false)
+        precondition(pairedLinks() == ["已配对 2 台设备"])
+        menu.pinLifetime = -1
+        click("添加设备")
+        precondition(!texts(panel).contains("00000000") && codeButtons() == ["重新生成"])
+        precondition(texts(panel).contains("配对码已过期"))
+        menu.pinLifetime = 300
+        menu.failPairing = true
+        click("重新生成")
+        precondition(codeButtons() == ["重试"] && texts(panel).contains("生成失败"))
+        menu.failPairing = false
+        click("重试")
+        precondition(texts(panel).contains("00000000") && codeButtons().isEmpty)
+        menu.pinAvailable = false
+        panel.refresh()
+        click("已配对 2 台设备")
+        precondition(texts(panel).contains("已配对设备 · 2") && texts(panel).contains("另一台设备"))
         click("撤销")
+        click("远程连接")
+        precondition(pairedLinks() == ["已配对 1 台设备"])
+        let remainingDevice = menu.devices
+        menu.devices = []
+        panel.refresh()
+        precondition(pairedLinks().isEmpty)
+        checkGuide(true)
+        precondition(codeButtons() == ["生成配对码"])
+        menu.devices = remainingDevice
+        panel.refresh()
         click("访问密码")
         click("配对后还需密码登录")
         click("网页 HTTPS")
@@ -190,10 +325,21 @@ final class Menu {
                 panel.go(i)
                 panel.layoutSubtreeIfNeeded()
                 let symbols = views(panel).compactMap { $0 as? NSImageView }.filter { $0.identifier?.rawValue == "sidebarSymbol" }
-                precondition(symbols.count == 6)
+                precondition(symbols.count == 7)
                 for icon in symbols {
                     precondition(icon.symbolConfiguration != nil && icon.image?.isValid == true)
                     precondition(icon.superview!.bounds.contains(icon.frame) && icon.frame.width > 0)
+                }
+                if i == 0 {
+                    checkGuide(false)
+                    checkConnectionFits()
+                    click("添加设备")
+                    checkGuide(true)
+                    if size.height == 604 { checkConnectionFits() }
+                    else {
+                        let scroll = panel.subviews.compactMap { $0 as? NSScrollView }.first!
+                        precondition(scroll.documentView!.frame.height > scroll.contentSize.height)
+                    }
                 }
                 if (1...4).contains(i) {
                     let glyphs = views(panel).compactMap { $0 as? NSImageView }.filter { $0.identifier?.rawValue == "contentSymbol" }
@@ -291,7 +437,7 @@ final class Menu {
         precondition(WakeEditor([:]).value() is NSNull)
         click("远程连接")
         click("停止服务")
-        precondition(menu.routes==["pairing","pairing","revoke","web-tls","stop"])
+        precondition(menu.routes==Array(repeating:"pairing",count:5) + ["revoke","web-tls","pairing","stop"])
         menu.failQuota = true
         panel.menuWillOpen(status)
         let cached = views(status.items[0].view!).compactMap { ($0 as? NSTextField)?.stringValue }
@@ -376,6 +522,93 @@ final class Menu {
         click("切换")
         precondition(window.attachedSheet == nil)
         precondition(menu.switches == ["other","mock"] && menu.restarts == 2)
+        // Settings are local to a dedicated defaults domain and a fake login item.
+        panel.go(AppPreferences.settingsPage)
+        panel.layoutSubtreeIfNeeded()
+        func select(_ label: String, _ index: Int) {
+            let popup = views(panel).compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == label }!
+            popup.selectItem(at: index)
+            popup.sendAction(popup.action, to: popup.target)
+            panel.layoutSubtreeIfNeeded()
+        }
+        func toggle(_ title: String, _ enabled: Bool) {
+            let control = views(panel).compactMap { $0 as? NSSwitch }.first { $0.accessibilityLabel() == title }!
+            control.state = enabled ? .on : .off
+            control.sendAction(control.action, to: control.target)
+            panel.layoutSubtreeIfNeeded()
+        }
+        precondition(AppPreferences.showAtLaunch && AppPreferences.startPage == 0 && !AppPreferences.english)
+        precondition(!menu.autoEnabled)
+        menu.delayAutoRead = true
+        panel.menuWillOpen(status)
+        quickAuto.state = .on
+        quickAuto.sendAction(quickAuto.action, to: quickAuto.target)
+        menu.delayedAutoRead!()
+        menu.delayAutoRead = false
+        menu.delayedAutoRead = nil
+        precondition(menu.autoEnabled && quickAuto.state == .on && quickAuto.isEnabled)
+        precondition(texts(autoItem.view!).contains("待继续 1 · 等待额度恢复"))
+        precondition(views(panel).compactMap { $0 as? NSSwitch }.first {
+            $0.accessibilityLabel() == "额度恢复后自动继续任务"
+        }?.state == .on)
+        quickAuto.state = .off
+        quickAuto.sendAction(quickAuto.action, to: quickAuto.target)
+        precondition(!menu.autoEnabled && quickAuto.state == .off)
+        panel.menuDidClose(status)
+        toggle("额度恢复后自动继续任务", true)
+        precondition(quickAuto.state == .on)
+        precondition(menu.autoEnabled && texts(panel).contains("待继续 1 · 等待额度恢复"))
+        select("默认页面", 2)
+        toggle("启动时显示主界面", false)
+        select("界面语言", 1)
+        AppPreferences.defaults = UserDefaults(suiteName: suite)!
+        precondition(!AppPreferences.showAtLaunch && AppPreferences.startPage == 5 && AppPreferences.english)
+        precondition(texts(panel).contains("Settings") && texts(panel).contains("Default page"))
+        precondition(!views(panel).compactMap { $0 as? NSButton }.contains { $0.title == "Open Login Items…" })
+        precondition(texts(panel).contains("Pending 1 · Waiting for quota to reset"))
+        let englishItem = panel.autoContinueMenuItem()
+        let englishSwitch = englishItem.view!.subviews.compactMap { $0 as? NSSwitch }.first!
+        precondition(englishSwitch.state == .on && englishSwitch.accessibilityLabel() == "Auto-continue after quota resets")
+        for field in englishItem.view!.subviews.compactMap({ $0 as? NSTextField }) {
+            precondition(field.frame.maxX < englishSwitch.frame.minX)
+            precondition(field.intrinsicContentSize.width <= field.frame.width)
+        }
+        toggle("Auto-continue after quota resets", false)
+        precondition(!menu.autoEnabled && englishSwitch.state == .off)
+        login.failRegistration = true
+        toggle("Open at login", true)
+        precondition(texts(panel).contains("Could not update login items. Check System Settings."))
+        login.failRegistration = false
+        toggle("Open at login", true)
+        precondition(login.status == .enabled)
+        toggle("Open at login", false)
+        precondition(login.status == .notRegistered)
+        login.status = .requiresApproval
+        panel.refreshLoginItem()
+        precondition(views(panel).compactMap { $0 as? NSButton }.contains { $0.title == "Open Login Items…" })
+        login.status = .notRegistered
+        panel.refreshLoginItem()
+        precondition(Settings.resetText(5400) == "Resets in 1h 30m")
+        precondition(serviceMessage("唤醒成功") == "Wake succeeded")
+        for size in [NSSize(width:690,height:490),NSSize(width:890,height:604)] {
+            panel.frame.size = size
+            for page in AppPreferences.sidebarOrder {
+                panel.go(page)
+                panel.layoutSubtreeIfNeeded()
+                let scroll = panel.subviews.compactMap { $0 as? NSScrollView }.first!
+                precondition(scroll.documentView!.frame.width <= scroll.contentSize.width)
+                let nav = views(panel).compactMap { $0 as? NSImageView }.filter { $0.identifier?.rawValue == "sidebarSymbol" }
+                let captions = nav.flatMap { $0.superview!.subviews }.compactMap { $0 as? NSTextField }
+                precondition(captions.allSatisfy { $0.frame.width >= $0.intrinsicContentSize.width })
+                if page == AppPreferences.settingsPage || (page == 0 && size.height == 604) {
+                    precondition(scroll.documentView!.frame.height <= scroll.contentSize.height)
+                }
+            }
+        }
+        select("Default page", 0)
+        toggle("Show window on launch", true)
+        select("Language", 0)
+        precondition(texts(panel).contains("设置") && AppPreferences.showAtLaunch && AppPreferences.startPage == 0)
         print("AppKit settings smoke passed")
     }
 }

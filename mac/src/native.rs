@@ -1,5 +1,6 @@
 mod control;
 use crate::*;
+pub(crate) use control::Continuation;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -117,6 +118,9 @@ impl Live {
         if let Some(live) = control::Control::discover(id).await {
             return Some(live);
         }
+        Self::desktop_tools(id).await
+    }
+    pub(crate) async fn desktop_tools(id: &str) -> Option<Self> {
         timeout(Duration::from_secs(2), Self::tools(id))
             .await
             .ok()
@@ -206,6 +210,81 @@ impl Live {
         Ok(json!({"accepted":true}))
     }
 }
+// The helper holds the same AX session across preflight and dispatch.
+// Closing stdin instead of confirming releases it without editing anything.
+pub(crate) struct WindowContinuation {
+    child: Option<tokio::process::Child>,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+impl WindowContinuation {
+    pub(crate) async fn prepare(request: Value) -> Api<(Self, Value)> {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut child = tokio::process::Command::new("mac/window-bridge")
+            .arg("--auto-continue")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| failure())?;
+        let lines = BufReader::new(child.stdout.take().ok_or_else(failure)?).lines();
+        let mut bridge = Self {
+            child: Some(child),
+            lines,
+        };
+        let frame = bridge.exchange(&request).await?;
+        Ok((bridge, frame))
+    }
+    async fn exchange(&mut self, request: &Value) -> Api<Value> {
+        timeout(Duration::from_secs(9), async {
+            self.child
+                .as_mut()
+                .ok_or_else(failure)?
+                .stdin
+                .as_mut()
+                .ok_or_else(failure)?
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .map_err(|_| failure())?;
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .map_err(|_| failure())?
+                .ok_or_else(failure)?;
+            serde_json::from_str(&line).map_err(|_| failure())
+        })
+        .await
+        .map_err(|_| failure())?
+    }
+    // None means the helper explicitly stopped before pressing Send. A
+    // broken pipe or missing receipt can follow a press and is never retried.
+    pub(crate) async fn send(mut self) -> Option<bool> {
+        let Ok(reply) = self.exchange(&json!({"message":"continue"})).await else {
+            return Some(false);
+        };
+        match reply["state"].as_str() {
+            Some("sent") => Some(true),
+            Some(
+                "away" | "mismatch" | "occupied" | "userActive" | "permission" | "changed"
+                | "editFailed",
+            ) => None,
+            _ => Some(false),
+        }
+    }
+}
+impl Drop for WindowContinuation {
+    fn drop(&mut self) {
+        // Allow the helper to restore the previous chat on cancellation.
+        if let Some(mut child) = self.child.take() {
+            child.stdin.take();
+            tokio::spawn(async move {
+                let _ = timeout(Duration::from_secs(3), child.wait()).await;
+            });
+        }
+    }
+}
+
 pub async fn window(request: Value) -> Api<Value> {
     let raw = helper("mac/window-bridge", &[], request).await?;
     serde_json::from_slice(&raw).map_err(|_| failure())

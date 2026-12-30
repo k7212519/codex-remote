@@ -259,6 +259,7 @@ fn main() -> Result<()> {
         .args([
             "-parse-as-library",
             "mac/Menu.swift",
+            "mac/Preferences.swift",
             "mac/DirectLaunch.swift",
             "mac/Settings.swift",
             "mac/target/release/libcodex_remote.a",

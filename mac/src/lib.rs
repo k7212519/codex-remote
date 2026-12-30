@@ -98,6 +98,7 @@ struct App {
     foreground: bool,
     active: Mutex<Option<Runtime>>,
     accounts: Mutex<accounts::State>,
+    continuation: accounts::continuation::Controller,
     events: std::sync::Mutex<Vec<Value>>,
     shutdown: Notify,
 }
@@ -403,6 +404,7 @@ pub async fn run(menu: bool) -> Result<()> {
     ))
     .await?;
     let app = Arc::new(App {
+        continuation: accounts::continuation::Controller::load(&root),
         root,
         base,
         token: identity::random::<32>(),
@@ -429,6 +431,7 @@ pub async fn run(menu: bool) -> Result<()> {
         }
     }
     tokio::spawn(accounts::scheduler(app.clone()));
+    tokio::spawn(accounts::continuation::monitor(app.clone()));
     if show {
         reveal(&app.origin, &app.token)
     }

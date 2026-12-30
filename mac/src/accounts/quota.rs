@@ -29,7 +29,12 @@ pub(super) fn windows(reply: &Value, workspace: &str) -> Api<Value> {
     Ok(result)
 }
 
-async fn query(bin: &Path, session: &Session) -> Api<Value> {
+pub(super) struct Snapshot {
+    pub windows: Value,
+    pub allowed: Option<bool>,
+}
+
+pub(super) async fn query(bin: &Path, session: &Session) -> Api<Snapshot> {
     let workspace = profile(session.auth())?.workspace;
     timeout(Duration::from_secs(12), async {
         let mut client = rpc::Client::isolated(bin, session.dir.path()).await?;
@@ -39,7 +44,12 @@ async fn query(bin: &Path, session: &Session) -> Api<Value> {
                 json!({"excludeResetCreditDetails":true}),
             )
             .await?;
-        windows(&reply, &workspace)
+        Ok(Snapshot {
+            windows: windows(&reply, &workspace)?,
+            // The desktop protocol explicitly forbids inferring recovery from
+            // a reset timestamp or remaining percentages.
+            allowed: reply["ordinaryUsageAllowed"].as_bool(),
+        })
     })
     .await
     .map_err(|_| err(504, "额度查询超时"))?
@@ -80,7 +90,7 @@ pub(super) async fn read(
     while let Some((id, result)) = pending.next().await {
         let reply = result.and_then(|(session, reply)| {
             session.finish(vault, home, &id)?;
-            reply
+            reply.map(|snapshot| snapshot.windows)
         });
         if single {
             return reply;

@@ -84,6 +84,20 @@ fn string(v: &Value) -> &str {
 fn items(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
+pub(crate) fn window_anchor(meta: &Value, turns: &[Value]) -> Option<Value> {
+    let title = meta["name"].as_str().filter(|s| !s.is_empty())?;
+    let turn = turns.last()?;
+    let text = items(&turn["timeline"])
+        .iter()
+        .rev()
+        .find(|item| item["type"] == "user")
+        .map(|item| &item["text"])
+        .unwrap_or(&turn["input"])
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 64000)?;
+    Some(json!({"title":title,"anchors":[text]}))
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -161,25 +175,17 @@ impl Worker {
         rpc::turns(id, &p)
     }
     async fn anchor(&self, id: &str, meta: &Value, turns: &[Value]) -> Option<Value> {
-        let title = meta["name"].as_str().filter(|s| !s.is_empty())?;
-        let turn = turns.last()?;
-        let text = items(&turn["timeline"])
-            .iter()
-            .rev()
-            .find(|item| item["type"] == "user")
-            .map(|item| &item["text"])
-            .unwrap_or(&turn["input"])
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 64000)?;
+        let req = window_anchor(meta, turns)?;
+        let title = &req["title"];
         if self.rows.lock().await.as_ref().is_none_or(|catalog| {
             catalog
                 .rows
                 .iter()
-                .any(|r| r["id"] != id && r["name"] == title)
+                .any(|r| r["id"] != id && &r["name"] == title)
         }) {
             return None;
         }
-        Some(json!({"title":title,"anchors":[text]}))
+        Some(req)
     }
     async fn state(&self, s: &str, id: &str) -> Api<StateRead> {
         let m = self.meta(id).await?;

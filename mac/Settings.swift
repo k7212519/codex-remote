@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import CoreImage
 
 // Draw above the native bezel without changing the control's hit area, focus
@@ -117,6 +118,11 @@ private final class SidebarButton: NSButton {
         caption.frame = NSRect(x: 44, y: round(bounds.midY - height/2),
                                width: max(0, bounds.width - 52), height: height)
     }
+    func rename(_ title: String) {
+        caption.stringValue = title
+        setAccessibilityLabel(title)
+        needsLayout = true
+    }
     func select(_ value: Bool) {
         selected = value
         setAccessibilitySelected(value)
@@ -195,27 +201,31 @@ private func qr(_ message:String,_ size:CGFloat)->NSImageView {
 // A missing window and a reported 0% have different meanings, regardless of plan.
 private struct QuotaSnapshot {
     struct Window {
-        let title: String
+        let key: String
+        var title: String { key == "weekly" ? tr("周","Week") : tr("5 小时","5 hr") }
         let remaining: Double
         let reset: Date?
     }
     let windows: [Window]
     let error: String?
-    let message: String
+    let loading: Bool
+    var message: String {
+        if error != nil { return tr("读取失败","Read failed") }
+        return loading ? tr("等待读取","Loading…") : tr("暂无额度数据","No quota data")
+    }
 
     init(_ data: Object? = nil, cached: QuotaSnapshot? = nil) {
+        loading = data == nil
         error = data?["error"] as? String
         if error != nil {
             windows = cached?.windows ?? []
-            message = "读取失败"
         } else {
-            windows = [("fiveHour","5 小时"),("weekly","周")].compactMap { key,title in
+            windows = ["fiveHour","weekly"].compactMap { key in
                 guard let entry = data?[key] as? Object,
                       let remaining = entry["remainingPercent"] as? Double else { return nil }
                 let reset = (entry["resetsAt"] as? Double).map { Date(timeIntervalSince1970:$0) }
-                return Window(title:title,remaining:remaining,reset:reset)
+                return Window(key:key,remaining:remaining,reset:reset)
             }
-            message = data == nil ? "等待读取" : "暂无额度数据"
         }
     }
 }
@@ -224,23 +234,47 @@ final class Settings:NSView {
     weak var owner:Menu?
     override var isFlipped:Bool{true}
     private let document=TopDocument(),scroll=NSScrollView(), side=NSVisualEffectView()
-    private let title=label("远程连接",22,.semibold),state=label("",12,.medium)
+    private let title=label(tr("远程连接","Connection"),22,.semibold),state=label("",12,.medium)
     private let notice=label("",12,.medium,.systemRed)
     private let footer=label("",12,.medium,.secondaryLabelColor)
     private let timerText=label("",12,.regular,.secondaryLabelColor)
-    private let names=["远程连接","配对设备","局域网","访问密码","网页 HTTPS","账号与唤醒"]
+    private var names: [String] { [tr("远程连接","Connection"),tr("配对设备","Devices"),tr("局域网","Network"),tr("访问密码","Password"),tr("网页 HTTPS","Web HTTPS"),tr("账号与唤醒","Accounts"),tr("设置","Settings")] }
+    private let connectionGroup = label(tr("连接","Overview"),12,.medium,.secondaryLabelColor)
+    private let networkGroup = label(tr("网络与安全","Network & Security"),12,.medium,.secondaryLabelColor)
+    lazy var loginItem: LoginItem = SMAppService.mainApp
+    private var loginStatus: SMAppService.Status?
+    private var loginFailure: String?
+    private var autoTitle: String { tr("额度恢复后自动继续任务","Auto-continue after quota resets") }
+    private var autoEnabled: Bool?
+    private var autoMessage = ""
+    private var autoPending = 0
+    private var autoSaving = false
+    private var autoRequest: UUID?
+    private weak var menuAutoSwitch: NSSwitch?
+    private weak var menuAutoDetail: NSTextField?
     private var buttons=[SidebarButton]()
     private var fields=[String:NSTextField]()
     private let hosts=NSPopUpButton()
     private var hostValues=[String]()
-    private var page=0, busy=false, fetching=false, advanced=false
-    private var status=Object(), expiry=Date.distantPast,pin=""
+    private var page=0, busy=false, advanced=false
+    private var statusRequest: UUID?
+    private var addingDevice = false
+    private enum PairingCode: Equatable {
+        case idle, generating, active(String, Date), expired, failed
+
+        var isValid: Bool {
+            guard case let .active(_, expiry) = self else { return false }
+            return expiry > Date()
+        }
+    }
+    private var pairingCode = PairingCode.idle
+    private var status=Object()
     private var gateway:Object{status["gateway"] as? Object ?? [:]}
     private var running:Bool{gateway["running"] as? Bool == true}
     private var password:Bool{status["passwordEnabled"] as? Bool == true}
-    private let all=NSButton(checkboxWithTitle:"允许选择全部聊天",target:nil,action:nil)
-    private let requirePassword=NSButton(checkboxWithTitle:"配对后还需密码登录",target:nil,action:nil)
-    private let tls=NSButton(checkboxWithTitle:"使用 HTTPS",target:nil,action:nil)
+    private let all=NSButton(checkboxWithTitle:tr("允许选择全部聊天","Allow all chats"),target:nil,action:nil)
+    private let requirePassword=NSButton(checkboxWithTitle:tr("配对后还需密码登录","Require a password after pairing"),target:nil,action:nil)
+    private let tls=NSButton(checkboxWithTitle:tr("使用 HTTPS","Use HTTPS"),target:nil,action:nil)
     private var card:NSStackView?
     private var sideWidth:CGFloat{max(187,min(234,round(bounds.width*0.25)))}
     override init(frame:NSRect){
@@ -272,16 +306,15 @@ final class Settings:NSView {
         let nameX=logo.frame.maxX+4
         place(brand,nameX,round(62-nameHeight/2),sideWidth-nameX-12,nameHeight)
         brand.autoresizingMask=[.minYMargin,.width]
-        place(label("连接",12,.medium,.secondaryLabelColor),23,103,120,19)
-        place(label("网络与安全",12,.medium,.secondaryLabelColor),23,257,130,19)
+        place(connectionGroup,23,103,154,19)
+        place(networkGroup,23,257,154,19)
         let icons: [(String, CGFloat)] = [
             ("antenna.radiowaves.left.and.right", 17), ("macbook.and.iphone", 15),
-            ("wifi", 16), ("key", 16), ("checkmark.shield", 17), ("person.2", 15)
+            ("wifi", 16), ("key", 16), ("checkmark.shield", 17), ("person.2", 15), ("gearshape", 17)
         ]
         for i in names.indices {
-            let y: CGFloat = [124,166,280,322,364,208][i]
             let button = SidebarButton(names[i], symbol: icons[i].0, size: icons[i].1) { [weak self] in self?.go(i) }
-            place(button, 12, y, sideWidth-24, 40)
+            place(button, 12, 0, sideWidth-24, 40)
             button.autoresizingMask = [.minYMargin,.width]
             buttons.append(button)
         }
@@ -297,6 +330,13 @@ final class Settings:NSView {
         super.layout()
         let w=sideWidth,x=w+24
         side.frame=NSRect(x:0,y:0,width:w,height:bounds.height)
+        // Compact the navigation only when the window approaches its minimum height.
+        let step = min(42, floor((bounds.height - 232) / 7))
+        networkGroup.frame.origin.y = bounds.height - (124 + step * 3 + 7) - 19
+        for (index, page) in AppPreferences.sidebarOrder.enumerated() {
+            let top = 124 + CGFloat(index) * step + (index >= 3 ? 30 : 0) + (page == AppPreferences.settingsPage ? 6 : 0)
+            buttons[page].frame = NSRect(x:12,y:bounds.height-top-step+2,width:w-24,height:step-2)
+        }
         footer.frame=NSRect(x:23,y:bounds.height-61,width:w-35,height:44)
         title.frame=NSRect(x:x,y:38,width:220,height:32)
         state.frame=NSRect(x:bounds.width-170,y:43,width:141,height:24)
@@ -316,9 +356,11 @@ final class Settings:NSView {
     }
     @objc private func toggle(){render()}
     func go(_ n:Int){
+        addingDevice = false
         if page != n {fields.removeAll();advanced=false;document.scroll(.zero)}
         page=n;notice.stringValue=""
         if n == 5 { accounts() }
+        if n == AppPreferences.settingsPage { autoContinue() }
         configure()
         render()
     }
@@ -337,13 +379,13 @@ final class Settings:NSView {
         if let current,let n=hostValues.firstIndex(of:current){hosts.selectItem(at:n)}
     }
     private func desktopState(_ gateway:Object) -> String {
-        guard gateway["running"] as? Bool == true else { return "服务已停止" }
+        guard gateway["running"] as? Bool == true else { return tr("服务已停止","Service stopped") }
         let chats = gateway["chats"] as? [Object] ?? []
-        if chats.contains(where: { $0["appServer"] as? Bool == true }) { return "已直连 Codex 运行时" }
-        if chats.contains(where: { $0["macRun"] as? Bool == true }) { return "Mac 正在实时执行手机任务" }
-        if chats.contains(where: { $0["ready"] as? Bool == true }) { return "桌面会话已就绪" }
-        if chats.contains(where: { $0["windowLinked"] as? Bool == true }) { return "正在同步桌面窗口" }
-        return "尚未连接实时桌面会话"
+        if chats.contains(where: { $0["appServer"] as? Bool == true }) { return tr("已直连 Codex 运行时","Connected to the Codex runtime") }
+        if chats.contains(where: { $0["macRun"] as? Bool == true }) { return tr("Mac 正在实时执行手机任务","Mac is running a task from your phone") }
+        if chats.contains(where: { $0["ready"] as? Bool == true }) { return tr("桌面会话已就绪","Desktop session ready") }
+        if chats.contains(where: { $0["windowLinked"] as? Bool == true }) { return tr("正在同步桌面窗口","Syncing the desktop window") }
+        return tr("尚未连接实时桌面会话","No live desktop session connected")
     }
     private struct DeviceState: Equatable {
         let id, name: String
@@ -360,34 +402,56 @@ final class Settings:NSView {
         (gateway["devices"] as? [Object] ?? []).map(DeviceState.init)
     }
     func refresh(_ reset:Bool=false){
-        guard !fetching,!busy else{return}
+        guard statusRequest == nil, !busy else { return }
+        if page == AppPreferences.settingsPage { autoContinue() }
         if page == 5 && (Date() >= nextAccountRefresh || loggingIn || waking) { accounts() }
-        fetching=true
+        let request = UUID()
+        statusRequest = request
         owner?.call("status"){[weak self] data in
-            guard let self else{return}
-            self.fetching=false
-            if let error=data["error"] as? String{self.notice.stringValue=error;return}
+            guard let self, self.statusRequest == request else { return }
+            self.statusRequest = nil
+            if let error=data["error"] as? String{self.notice.stringValue=serviceMessage(error);return}
             let first=self.status.isEmpty
             let changed=self.running != ((data["gateway"] as? Object)?["running"] as? Bool == true)
             let next=data["gateway"] as? Object ?? [:]
+            let count = (next["devices"] as? [Object])?.count ?? 0
+            let previousCount = (self.gateway["devices"] as? [Object])?.count ?? 0
+            if count == 0 || count > previousCount || changed { self.addingDevice = false }
+            let previousCode = self.pairingCode
+            if next["pinAvailable"] as? Bool != true {
+                if changed || count > previousCount {
+                    self.pairingCode = .idle
+                } else if case .active = previousCode {
+                    self.pairingCode = previousCode.isValid ? .idle : .expired
+                }
+            }
             let redraw=next["pairingURL"] as? String != self.gateway["pairingURL"] as? String
                 || next["webAddress"] as? String != self.gateway["webAddress"] as? String
+                || (self.page == 0 && count != previousCount)
                 || (self.page == 1 && (self.devices(next) != self.devices(self.gateway) || self.desktopState(next) != self.desktopState(self.gateway)))
-                || (next["pinAvailable"] as? Bool != true && !self.pin.isEmpty)
+                || self.pairingCode != previousCode
             self.status=data
             if first || reset {self.fields.removeAll();self.configure()}
-            if !self.running || self.gateway["pinAvailable"] as? Bool != true {self.pin=""}
             if first || reset || changed || redraw {self.render()}
         }
     }
     private func submit(_ route:String,_ values:Object,_ done:((Object)->Void)?=nil){
         guard !busy else{return}
+        // A status read started before this mutation must not clear a newly issued code.
+        statusRequest = nil
         busy=true;notice.stringValue=""
         owner?.call(route,values){[weak self] reply in
             guard let self else{return}
             self.busy=false
-            if let error=reply["error"] as? String {self.notice.stringValue=error;return}
-            self.pin=""
+            if let error=reply["error"] as? String {
+                self.notice.stringValue=serviceMessage(error)
+                if self.pairingCode == .generating {
+                    self.pairingCode = .failed
+                    if self.page == 0 { self.render() }
+                }
+                return
+            }
+            if route != "revoke" { self.pairingCode = .idle }
             done?(reply)
             self.refresh(true)
         }
@@ -399,11 +463,21 @@ final class Settings:NSView {
                 if field.stringValue != text { field.stringValue = text }
             }
         }
-        let seconds=Int(ceil(expiry.timeIntervalSinceNow))
-        if seconds<=0 && !pin.isEmpty{pin="";render()}
-        timerText.stringValue=seconds>0 ? "有效期剩余 \(seconds) 秒" : ""
+        guard case let .active(_, expiry) = pairingCode else { return }
+        let seconds = Int(ceil(expiry.timeIntervalSinceNow))
+        if seconds <= 0 {
+            pairingCode = .expired
+            if page == 0 { render() }
+        } else {
+            timerText.stringValue = tr("有效期剩余 \(seconds) 秒", "Expires in \(seconds)s")
+        }
     }
     private func pair(_ config:Object?=nil){
+        guard !busy else { return }
+        if config == nil {
+            pairingCode = .generating
+            render()
+        }
         var body:Object=["mode":"existing","rotate":true,"apply":config != nil]
         body["config"]=config
         submit("pairing",body){[weak self] result in
@@ -411,10 +485,19 @@ final class Settings:NSView {
             let formatter=ISO8601DateFormatter()
             formatter.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
             let date=result["expiresAt"] as? String ?? ""
-            self.expiry=formatter.date(from:date) ?? ISO8601DateFormatter().date(from:date) ?? .distantPast
-            self.pin=result["pin"] as? String ?? ""
-            self.page=0
-            self.tick()
+            if let expiry = formatter.date(from: date) ?? ISO8601DateFormatter().date(from: date),
+               let pin = result["pin"] as? String, !pin.isEmpty {
+                self.pairingCode = .active(pin, expiry)
+                self.tick()
+            } else {
+                self.pairingCode = .failed
+            }
+            if config != nil {
+                self.addingDevice = true
+                self.page = 0
+            } else if self.page == 0 {
+                self.render()
+            }
         }
     }
     private func field(_ key:String,_ name:String,_ value:String="",_ placeholder:String="",choose:Bool=false)->NSView{
@@ -429,7 +512,7 @@ final class Settings:NSView {
         let l=label(name,13)
         l.widthAnchor.constraint(equalToConstant:90).isActive=true
         let line=row(l,f)
-        if choose{line.addArrangedSubview(ActionButton("选择…"){[weak self] in
+        if choose{line.addArrangedSubview(ActionButton(tr("选择…","Choose…")){[weak self] in
             guard let window=self?.window else{return}
             let p=NSOpenPanel()
             p.beginSheetModal(for:window){if $0 == .OK{f.stringValue=p.url?.path ?? ""}}
@@ -438,7 +521,7 @@ final class Settings:NSView {
     }
     private func value(_ key:String)->String{fields[key]?.stringValue ?? ""}
     private func apply(){
-        guard hostValues.indices.contains(hosts.indexOfSelectedItem) else{notice.stringValue="请选择局域网网卡";return}
+        guard hostValues.indices.contains(hosts.indexOfSelectedItem) else{notice.stringValue=tr("请选择局域网网卡","Select a network interface");return}
         let c=status["config"] as? Object ?? [:]
         let ids=fields["ids"]?.stringValue.split(whereSeparator:{$0.isWhitespace}).map{["id":String($0)]} ?? c["threads"] as? [[String:String]] ?? []
         let cfg:Object=["mode":"existing","host":hostValues[hosts.indexOfSelectedItem],"webPort":Int(value("webPort")) ?? 0,"port":fields["port"].map{Int($0.stringValue) ?? 0} ?? c["port"] as? Int ?? 9443,"name":fields["name"]?.stringValue ?? c["name"] as? String ?? "Mac","codexBinary":fields["binary"]?.stringValue ?? c["codexBinary"] as? String ?? "","allowSelectedChats":all.state == .on,"threads":all.state == .on ? []:ids]
@@ -456,7 +539,7 @@ final class Settings:NSView {
         if let accountRequest {
             if action != "list" {
                 if accountRequest == "list" && pendingAction == nil { pendingAction = (action,body) }
-                else { notice.stringValue = "上次操作尚未完成，请稍后重试" }
+                else { notice.stringValue = tr("上次操作尚未完成，请稍后重试","An operation is in progress. Try again shortly.") }
             }
             return
         }
@@ -475,12 +558,12 @@ final class Settings:NSView {
                 }
             }
             if let error = data["error"] as? String {
-                if self.page == 5 { self.notice.stringValue = error }
+                if self.page == 5 { self.notice.stringValue = serviceMessage(error) }
                 self.populateAccountMenu(error)
                 if action == "switch" {
                     let alert = NSAlert()
-                    alert.messageText = "切换账号失败"
-                    alert.informativeText = error
+                    alert.messageText = tr("切换账号失败","Could not switch accounts")
+                    alert.informativeText = serviceMessage(error)
                     alert.runModal()
                 }
                 return
@@ -490,7 +573,7 @@ final class Settings:NSView {
                       url.scheme == "https", url.host == "auth.openai.com", NSWorkspace.shared.open(url)
                 else {
                     self.accounts("cancel")
-                    self.notice.stringValue = "无法打开登录页面，请检查默认浏览器"
+                    self.notice.stringValue = tr("无法打开登录页面，请检查默认浏览器","Check your default browser and try signing in again.")
                     return
                 }
                 self.loginURL = url
@@ -535,8 +618,8 @@ final class Settings:NSView {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = detail
-        alert.addButton(withTitle:"确认")
-        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:tr("确认","Confirm"))
+        alert.addButton(withTitle:tr("取消","Cancel"))
         alert.enableButtonHover()
         alert.beginSheetModal(for:window) { [weak self] result in
             if result == .alertFirstButtonReturn { self?.accounts(action,input) }
@@ -573,7 +656,7 @@ final class Settings:NSView {
             guard let self else { return }
             self.readingQuota = false
             for id in batch where self.accountRows.contains(where: { $0["id"] as? String == id }) {
-                let data = reply[id] as? Object ?? ["error":reply["error"] ?? "额度查询失败"]
+                let data = reply[id] as? Object ?? ["error":reply["error"] ?? tr("额度查询失败","Quota request failed")]
                 let snapshot = QuotaSnapshot(data,cached:self.quotas[id])
                 self.quotas[id] = snapshot
                 let now = Date()
@@ -603,14 +686,14 @@ final class Settings:NSView {
     private func quotaLines(_ snapshot: QuotaSnapshot) -> [NSView] {
         if snapshot.windows.isEmpty {
             let message = hint(snapshot.message)
-            message.toolTip = snapshot.error
+            message.toolTip = snapshot.error.map(serviceMessage)
             return [message]
         }
         return snapshot.windows.map { quotaLine($0,error:snapshot.error) }
     }
 
     private func quotaLine(_ quota: QuotaSnapshot.Window, error: String?) -> NSView {
-        let title = quota.title + "额度"
+        let title = quota.key == "weekly" ? tr("周额度","Weekly") : tr("5 小时额度","5-hour limit")
         let remaining = quota.remaining
         let name = label(title,13,.medium)
         name.widthAnchor.constraint(equalToConstant:74).isActive = true
@@ -621,10 +704,10 @@ final class Settings:NSView {
         bar.minValue = 0
         bar.maxValue = 100
         bar.doubleValue = remaining
-        bar.setAccessibilityLabel(title + "剩余")
+        bar.setAccessibilityLabel(title + tr("剩余"," remaining"))
         bar.setContentHuggingPriority(.defaultLow,for:.horizontal)
         bar.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
-        let percent = label("剩余 \(Int(remaining.rounded()))%",12,.medium)
+        let percent = label(tr("剩余 \(Int(remaining.rounded()))%","\(Int(remaining.rounded()))% left"),12,.medium)
         percent.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
         percent.alignment = .right
         percent.widthAnchor.constraint(equalToConstant:72).isActive = true
@@ -633,20 +716,30 @@ final class Settings:NSView {
         reset.alignment = .right
         reset.widthAnchor.constraint(equalToConstant:134).isActive = true
         if let error {
-            reset.stringValue = "刷新失败，显示缓存"
-            reset.toolTip = error
+            reset.stringValue = tr("刷新失败，显示缓存","Cached · failed")
+            reset.toolTip = serviceMessage(error)
         } else if let date = quota.reset {
             reset.stringValue = Self.resetText(date.timeIntervalSinceNow)
             reset.toolTip = DateFormatter.localizedString(from:date,dateStyle:.medium,timeStyle:.short)
             countdowns.append((reset,date))
         } else {
-            reset.stringValue = "重置时间未知"
+            reset.stringValue = tr("重置时间未知","No reset time")
         }
         return row(name,bar,percent,reset)
     }
 
     static func resetText(_ seconds:TimeInterval, compact:Bool = false) -> String {
-        if seconds <= 0 { return "已到重置时间" }
+        if seconds <= 0 { return tr("已到重置时间","Reset due") }
+        if AppPreferences.english {
+            let minutes = Int(ceil(seconds / 60))
+            let hours = minutes / 60
+            let duration: String
+            if seconds < 60 { duration = "\(Int(ceil(seconds)))s" }
+            else if hours >= 24 { duration = "\(hours/24)d \(hours%24)h" }
+            else if hours > 0 { duration = "\(hours)h \(minutes%60)m" }
+            else { duration = "\(minutes)m" }
+            return (compact ? "In " : "Resets in ") + duration
+        }
         if seconds < 60 { return compact ? "\(Int(ceil(seconds)))秒后重置" : "不到 1 分钟后重置" }
         let minutes = Int(ceil(seconds/60))
         let hours = minutes / 60
@@ -666,18 +759,18 @@ final class Settings:NSView {
         guard let window else { return }
         let picker = WakePicker(accountRows,immediate:immediate,task:task)
         let alert = NSAlert()
-        alert.messageText = immediate ? "立即唤醒" : task == nil ? "添加唤醒任务" : "编辑唤醒任务"
+        alert.messageText = immediate ? tr("立即唤醒","Wake") : task == nil ? tr("添加唤醒任务","Add Wake Task") : tr("编辑唤醒任务","Edit Wake Task")
         alert.informativeText = immediate
-            ? "每个选中账号将依次发送一次模型请求，可能消耗额度。不会切换默认账号或更改定时任务。"
-            : "同一账号可加入多个任务。每个任务按 Mac 本地时间独立执行，每个选中账号都会发送一次模型请求，可能消耗额度。"
+            ? tr("每个选中账号将依次发送一次模型请求，可能消耗额度。不会切换默认账号或更改定时任务。","Each selected account will send one model request. This may use quota. Your default account and scheduled tasks will stay the same.")
+            : tr("同一账号可加入多个任务。每个任务按 Mac 本地时间独立执行，每个选中账号都会发送一次模型请求，可能消耗额度。","Accounts can join multiple tasks. Each task follows the Mac’s local time and sends one model request per account, which may use quota.")
         alert.accessoryView = picker
         let submit = alert.addButton(withTitle:"")
         picker.selectionChanged = { [weak submit] count in
             submit?.isEnabled = count > 0
-            submit?.title = (immediate ? "确认唤醒" : "保存任务") + "（\(count)）"
+            submit?.title = (immediate ? tr("确认唤醒","Wake") : tr("保存任务","Save Task")) + tr("（\(count)）"," (\(count))")
         }
         picker.selectionChanged?(picker.ids.count)
-        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:tr("取消","Cancel"))
         alert.enableButtonHover()
         alert.beginSheetModal(for:window) { [weak self] result in
             guard result == .alertFirstButtonReturn, !picker.ids.isEmpty else { return }
@@ -694,13 +787,13 @@ final class Settings:NSView {
     private var wakeTasks: [Object] { accountData["tasks"] as? [Object] ?? [] }
 
     private func taskViews() -> [NSView] {
-        let add = ActionButton("添加唤醒任务…",primary:true) { [weak self] in self?.showTaskEditor() }
-        let wake = ActionButton("立即唤醒…") { [weak self] in self?.showTaskEditor(immediate:true) }
+        let add = ActionButton(tr("添加唤醒任务…","Add Wake Task…"),primary:true) { [weak self] in self?.showTaskEditor() }
+        let wake = ActionButton(tr("立即唤醒…","Wake Now…")) { [weak self] in self?.showTaskEditor(immediate:true) }
         add.isEnabled = !loggingIn && !accountRows.isEmpty
         wake.isEnabled = add.isEnabled && !waking
         var content:[NSView] = [row(add,wake,NSView())]
-        if accountRows.isEmpty { return content + [hint("请先在「已保存账号」中添加账号。")] }
-        if loggingIn { content.append(hint("请先完成或取消登录。")) }
+        if accountRows.isEmpty { return content + [hint(tr("请先在「已保存账号」中添加账号。","Add an account in Saved Accounts first."))] }
+        if loggingIn { content.append(hint(tr("请先完成或取消登录。","Finish or cancel sign-in first."))) }
         func date(_ time:Any?) -> String {
             guard let seconds = time as? Double else { return "" }
             return DateFormatter.localizedString(from:Date(timeIntervalSince1970:seconds),dateStyle:.short,timeStyle:.short)
@@ -711,7 +804,7 @@ final class Settings:NSView {
         }
         let running = accountData["running"] as? String
         let runningTask = accountData["runningTask"] as? String
-        if wakeTasks.isEmpty { content.append(box([hint("暂无定时任务。添加时可一次选择多个账号。")])) }
+        if wakeTasks.isEmpty { content.append(box([hint(tr("暂无定时任务。添加时可一次选择多个账号。","No scheduled tasks. You can select multiple accounts when adding a task."))])) }
         for task in wakeTasks {
             guard let id = task["id"] as? String, let name = task["name"] as? String,
                   let ids = task["ids"] as? [String], let plan = task["schedule"] as? Object else { continue }
@@ -721,31 +814,31 @@ final class Settings:NSView {
             let busy = runningTask == id || !remaining.isEmpty
             let title = label(name,15,.semibold)
             title.toolTip = name
-            let edit = ActionButton("编辑…") { [weak self] in self?.showTaskEditor(task) }
-            let toggle = ActionButton(paused ? "恢复" : "暂停") { [weak self] in
+            let edit = ActionButton(tr("编辑…","Edit…")) { [weak self] in self?.showTaskEditor(task) }
+            let toggle = ActionButton(paused ? tr("恢复","Resume") : tr("暂停","Pause")) { [weak self] in
                 self?.accounts(paused ? "resumeTask" : "pauseTask",["taskId":id])
             }
-            let remove = ActionButton("删除") { [weak self] in
-                self?.confirmAction("删除「\(name)」？","仅删除此任务，保留所有账号和其他任务。","deleteTask",["taskId":id])
+            let remove = ActionButton(tr("删除","Delete")) { [weak self] in
+                self?.confirmAction(tr("删除「\(name)」？","Delete “\(name)”?"),tr("仅删除此任务，保留所有账号和其他任务。","All accounts and other tasks will be kept."),"deleteTask",["taskId":id])
             }
             for button in [edit,toggle,remove] { button.isEnabled = !loggingIn && !busy }
-            let status = busy ? "执行中" : paused ? "已暂停" : "下次 \(date(task["next"]))"
+            let status = busy ? tr("执行中","Running") : paused ? tr("已暂停","Paused") : tr("下次 ","Next ") + date(task["next"])
             let timing = label("\(WakeEditor.summary(plan))   ·   \(status)",13,.medium,
                                busy ? .controlAccentColor : .secondaryLabelColor)
             var details:[NSView] = [row(title,NSView(),edit,toggle,remove),timing]
             let last = date(task["last"])
-            details.append(label("\(ids.count) 个账号" + (last.isEmpty ? "" : "   ·   最近执行 \(last)"),12,.medium,.secondaryLabelColor))
+            details.append(label(tr("\(ids.count) 个账号","Accounts · \(ids.count)") + (last.isEmpty ? "" : tr("   ·   最近执行 \(last)","   ·   Last run \(last)")),12,.medium,.secondaryLabelColor))
             for member in ids {
-                let account = label(names[member] ?? "未知账号",13)
+                let account = label(names[member] ?? tr("未知账号","Unknown account"),13)
                 account.lineBreakMode = .byTruncatingMiddle
                 account.toolTip = names[member]
                 let active = runningTask == id && running == member
-                let result = active ? "正在唤醒…" : remaining.contains(member) ? "等待唤醒" : results[member]
+                let result = active ? tr("正在唤醒…","Waking…") : remaining.contains(member) ? tr("等待唤醒","Queued") : results[member]
                 let line = row(account,NSView())
                 if let result {
                     let color:NSColor = active ? .controlAccentColor : result == "唤醒成功" ? .systemGreen : .secondaryLabelColor
-                    let message = label(result,12,.medium,color)
-                    message.toolTip = result
+                    let message = label(serviceMessage(result),12,.medium,color)
+                    message.toolTip = serviceMessage(result)
                     message.widthAnchor.constraint(lessThanOrEqualToConstant:180).isActive = true
                     message.setContentCompressionResistancePriority(.defaultHigh,for:.horizontal)
                     line.addArrangedSubview(message)
@@ -765,36 +858,36 @@ final class Settings:NSView {
             guard let id = account["id"] as? String, let name = names[id] else { continue }
             let active = runningTask == nil && running == id
             let waiting = queued.contains(id)
-            let result = active ? "正在唤醒…" : waiting ? "等待唤醒" : account["result"] as? String
+            let result = active ? tr("正在唤醒…","Waking…") : waiting ? tr("等待唤醒","Queued") : account["result"] as? String
             if let result {
                 let when = waiting || active ? "" : date(account["manualAt"])
-                manual.append(hint("\(name)\n\(when.isEmpty ? "" : when + "   ·   ")\(result)"))
+                manual.append(hint("\(name)\n\(when.isEmpty ? "" : when + "   ·   ")\(serviceMessage(result))"))
             }
         }
-        if !manual.isEmpty { content += [label("手动唤醒记录",15,.semibold),box(manual)] }
-        content.append(hint("唤醒使用独立的临时会话，可能消耗额度。关闭设置窗口后仍按计划执行，退出应用后暂停。"))
+        if !manual.isEmpty { content += [label(tr("手动唤醒记录","Manual Wake History"),15,.semibold),box(manual)] }
+        content.append(hint(tr("唤醒使用独立的临时会话，可能消耗额度。关闭设置窗口后仍按计划执行，退出应用后暂停。","Wake tasks use temporary sessions and may use quota. They continue when the window closes and pause when you quit the app.")))
         return content
     }
 
     private func accountViews() -> [NSView] {
         let count = wakeTasks.count
-        let tabs = NSSegmentedControl(labels:["已保存账号 · \(accountRows.count)","唤醒任务 · \(count)"],
+        let tabs = NSSegmentedControl(labels:[tr("已保存账号","Saved Accounts") + " · \(accountRows.count)",tr("唤醒任务","Wake Tasks") + " · \(count)"],
                                      trackingMode:.selectOne,target:self,action:#selector(changeAccountTab(_:)))
         tabs.segmentDistribution = .fillEqually
         tabs.selectedSegment = showingTasks ? 1 : 0
         tabs.controlSize = .large
         _ = ButtonHover(tabs)
         var content:[NSView] = [tabs]
-        if let message = accountData["message"] as? String, !message.isEmpty { content.append(hint(message)) }
+        if let message = accountData["message"] as? String, !message.isEmpty { content.append(hint(serviceMessage(message))) }
         if showingTasks { return content + taskViews() }
 
         let login = loggingIn
         let warning = accountData["warning"] as? String
-        let add = ActionButton(login ? "取消登录" : "添加账号…",primary:!login) { [weak self] in
+        let add = ActionButton(login ? tr("取消登录","Cancel Sign-In") : tr("添加账号…","Add Account…"),primary:!login) { [weak self] in
             self?.accounts(login ? "cancel" : "login")
         }
         add.isEnabled = !waking
-        let refresh = ActionButton(readingQuota ? "正在读取额度…" : "刷新额度") { [weak self] in
+        let refresh = ActionButton(readingQuota ? tr("正在读取额度…","Loading Quota…") : tr("刷新额度","Refresh Quota")) { [weak self] in
             self?.quotaDue.removeAll()
             self?.loadQuotas()
             self?.render()
@@ -802,13 +895,13 @@ final class Settings:NSView {
         refresh.isEnabled = !readingQuota && !login && !waking && !accountRows.isEmpty
         content.append(row(add,refresh,NSView()))
         if !accountRows.isEmpty {
-            content.append(hint("「立即唤醒」会用该账号发送一次模型请求，可能消耗额度。"))
+            content.append(hint(tr("「立即唤醒」会用该账号发送一次模型请求，可能消耗额度。","Wake sends one model request using this account and may use quota.")))
         }
-        if let warning { content.append(hint(warning)) }
+        if let warning { content.append(hint(serviceMessage(warning))) }
         if login {
-            content.append(hint("请在浏览器选择账号。也可以复制链接至无痕窗口登录，请勿分享链接。"))
+            content.append(hint(tr("请在浏览器选择账号。也可以复制链接至无痕窗口登录，请勿分享链接。","Select an account in your browser or copy the link into a private window. Keep the link private.")))
             if let url = loginURL {
-                content.append(row(ActionButton("复制登录链接") {
+                content.append(row(ActionButton(tr("复制登录链接","Copy Sign-In Link")) {
                     let pasteboard = NSPasteboard.general
                     pasteboard.clearContents()
                     pasteboard.setString(url.absoluteString,forType:.string)
@@ -820,7 +913,7 @@ final class Settings:NSView {
                 }, NSView()))
             }
         }
-        if accountRows.isEmpty && warning == nil && !login { content.append(hint("未检测到本机 ChatGPT 登录，可添加账号。")) }
+        if accountRows.isEmpty && warning == nil && !login { content.append(hint(tr("未检测到本机 ChatGPT 登录，可添加账号。","No local ChatGPT sign-in found. Add an account to continue."))) }
         let green = NSColor(name:nil) { appearance in
             appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua ? .systemGreen :
                 NSColor(srgbRed:0.03,green:0.43,blue:0.22,alpha:1)
@@ -836,24 +929,24 @@ final class Settings:NSView {
             let header = row(title,NSView())
             header.heightAnchor.constraint(greaterThanOrEqualToConstant:28).isActive = true
             if active {
-                let badge = label("● 已登录",12,.semibold,green)
+                let badge = label(tr("● 已登录","● Active"),12,.semibold,green)
                 badge.setContentCompressionResistancePriority(.required,for:.horizontal)
                 header.addArrangedSubview(badge)
             }
             if needsLogin {
-                let loginAgain = ActionButton("重新登录…") { [weak self] in self?.accounts("login") }
+                let loginAgain = ActionButton(tr("重新登录…","Sign In…")) { [weak self] in self?.accounts("login") }
                 loginAgain.isEnabled = !login && !waking
                 header.addArrangedSubview(loginAgain)
             } else {
                 let running = accountData["running"] as? String == id
-                let wake = ActionButton(running ? "正在唤醒…" : queued.contains(id) ? "等待唤醒" : "立即唤醒") { [weak self] in
+                let wake = ActionButton(running ? tr("正在唤醒…","Waking…") : queued.contains(id) ? tr("等待唤醒","Queued") : tr("立即唤醒","Wake")) { [weak self] in
                     self?.accounts("wake",["id":id])
                 }
                 wake.isEnabled = !login && !waking
                 wake.setAccessibilityLabel("\(wake.title) \(name)")
                 header.addArrangedSubview(wake)
                 if !active || replace {
-                    let use = ActionButton(replace ? "应用新登录" : "切换") { [weak self] in
+                    let use = ActionButton(replace ? tr("应用新登录","Use Login") : tr("切换","Switch")) { [weak self] in
                         if replace {
                             self?.confirmSwitch(id,name)
                         } else {
@@ -865,78 +958,314 @@ final class Settings:NSView {
                 }
             }
             if !active {
-                let remove = ActionButton("移除") { [weak self] in
-                    self?.confirmAction("移除 \(name)？","会删除本机登录副本，并从各任务中移除该账号。没有其他账号的任务会一并删除。","remove",["id":id])
+                let remove = ActionButton(tr("移除","Remove")) { [weak self] in
+                    self?.confirmAction(tr("移除 \(name)？","Remove \(name)?"),tr("会删除本机登录副本，并从各任务中移除该账号。没有其他账号的任务会一并删除。","This removes the local login copy and the account from all tasks. Tasks with no remaining accounts will be deleted."),"remove",["id":id])
                 }
                 remove.isEnabled = !waking && !login
                 header.addArrangedSubview(remove)
             }
             let details = box(needsLogin
-                ? [header,hint("未找到本地凭据。请重新登录同一账号，原唤醒任务会保留。")]
+                ? [header,hint(tr("未找到本地凭据。请重新登录同一账号，原唤醒任务会保留。","Local credentials missing. Sign in again with the same account to keep its tasks."))]
                 : [header] + quotaLines(quotas[id] ?? QuotaSnapshot()),16)
             details.spacing = 10
             if active { details.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.09).cgColor }
             content.append(details)
         }
-        content.append(hint("登录凭据保存在本机私有目录中，未加密。请勿分享账号文件。"))
+        content.append(hint(tr("登录凭据保存在本机私有目录中，未加密。请勿分享账号文件。","Credentials are stored unencrypted in a private folder on this Mac. Keep account files private.")))
         return content
+    }
+
+    // Use the native account capability. A browser settings token cannot
+    // enable automatic sends. Ignore polls started before a switch change.
+    private func autoContinue(_ enabled: Bool? = nil) {
+        guard !autoSaving, enabled != nil || autoRequest == nil else { return }
+        let request = UUID()
+        autoRequest = request
+        var input: Object = ["action":"autoContinue"]
+        if let enabled {
+            input["enabled"] = enabled
+            autoSaving = true
+            updateAutoMenu(saving: enabled)
+        }
+        owner?.call("accounts",input) { [weak self] reply in
+            guard let self, self.autoRequest == request else { return }
+            self.autoRequest = nil
+            self.autoSaving = false
+            let current = reply["enabled"] as? Bool
+            let message = reply["message"] as? String ?? ""
+            let pending = reply["pending"] as? Int ?? 0
+            let changed = current != self.autoEnabled || message != self.autoMessage || pending != self.autoPending
+            self.autoEnabled = current
+            self.autoMessage = message
+            self.autoPending = pending
+            self.updateAutoMenu(error: reply["error"] as? String)
+            guard self.page == AppPreferences.settingsPage else { return }
+            if let error = reply["error"] as? String { self.notice.stringValue = serviceMessage(error) }
+            if changed || enabled != nil { self.render() }
+        }
+    }
+
+    @objc private func changeAutoContinue(_ sender: NSSwitch) {
+        if page == AppPreferences.settingsPage { notice.stringValue = "" }
+        sender.isEnabled = false
+        autoContinue(sender.state == .on)
+    }
+
+    private func preferenceViews() -> [NSView] {
+        func picker(_ title: String, _ options: [String], _ selected: Int, _ action: Selector) -> NSView {
+            let popup = NSPopUpButton()
+            popup.addItems(withTitles: options)
+            popup.selectItem(at: selected)
+            popup.target = self
+            popup.action = action
+            popup.setAccessibilityLabel(title)
+            popup.widthAnchor.constraint(equalToConstant: 188).isActive = true
+            _ = ButtonHover(popup)
+            return row(label(title), NSView(), popup)
+        }
+        func toggleRow(_ title: String, _ enabled: Bool, _ action: Selector) -> NSView {
+            let control = NSSwitch()
+            control.state = enabled ? .on : .off
+            control.target = self
+            control.action = action
+            control.setAccessibilityLabel(title)
+            if action == #selector(changeAutoContinue(_:)) {
+                control.isEnabled = autoEnabled != nil && !autoSaving
+            }
+            return row(label(title), NSView(), control)
+        }
+        let language = picker(tr("界面语言","Language"), ["简体中文","English"],
+                              AppPreferences.english ? 1 : 0, #selector(changeLanguage(_:)))
+        let order = AppPreferences.sidebarOrder
+        let titles = names
+        let start = picker(tr("默认页面","Default page"), order.map { titles[$0] },
+                           order.firstIndex(of: AppPreferences.startPage) ?? 0, #selector(changeStartPage(_:)))
+        let show = toggleRow(tr("启动时显示主界面","Show window on launch"),
+                             AppPreferences.showAtLaunch, #selector(changeLaunchMode(_:)))
+        let status = loginItem.status
+        loginStatus = status
+        let login = toggleRow(tr("开机自启动（登录 Mac 时）","Open at login"),
+                              status == .enabled, #selector(changeLoginItem(_:)))
+        var loginRows = [login]
+        // On first launch macOS can return .notFound until the first registration.
+        if status == .requiresApproval || loginFailure != nil {
+            let message = status == .requiresApproval
+                ? tr("请在系统设置中允许 Codex Remote 登录时启动。","Allow Codex Remote to open at login in System Settings.")
+                : tr("无法更新登录项，请检查系统设置。","Could not update login items. Check System Settings.")
+            let detail = hint(message)
+            detail.toolTip = loginFailure
+            loginRows.append(detail)
+            loginRows.append(row(ActionButton(tr("打开登录项设置…","Open Login Items…")) {
+                SMAppService.openSystemSettingsLoginItems()
+            }, NSView()))
+        }
+        let resume = toggleRow(autoTitle, autoEnabled == true, #selector(changeAutoContinue(_:)))
+        var general = [language, resume,
+            hint(tr("仅为开启后因额度耗尽而停止的任务发送 continue，可能消耗额度。优先在后台发送，必要时会在 Mac 空闲时切换对话。",
+                    "Sends continue for new quota failures. This uses quota and may switch chats when your Mac is idle."))]
+        if autoEnabled == true && !autoMessage.isEmpty {
+            let count = autoPending > 0 ? tr("待继续 \(autoPending) · ","Pending \(autoPending) · ") : ""
+            general.append(hint(count + serviceMessage(autoMessage)))
+        }
+        let first = box(general,14)
+        let startup = box([show, start,
+            hint(tr("关闭显示选项后，可从菜单栏打开主界面。",
+                    "When off, open the main window from the menu bar."))] + loginRows,14)
+        first.spacing = 9
+        startup.spacing = 9
+        return [
+            label(tr("通用","General"),16,.semibold), first,
+            label(tr("启动","Startup"),16,.semibold), startup
+        ]
+    }
+
+    @objc private func changeLanguage(_ sender: NSPopUpButton) {
+        AppPreferences.english = sender.indexOfSelectedItem == 1
+        owner?.installMenus()
+        connectionGroup.stringValue = tr("连接","Overview")
+        networkGroup.stringValue = tr("网络与安全","Network & Security")
+        for (button, title) in zip(buttons, names) { button.rename(title) }
+        all.title = tr("允许选择全部聊天","Allow all chats")
+        requirePassword.title = tr("配对后还需密码登录","Require a password after pairing")
+        tls.title = tr("使用 HTTPS","Use HTTPS")
+        notice.stringValue = ""
+        tick()
+        render()
+    }
+
+    @objc private func changeStartPage(_ sender: NSPopUpButton) {
+        AppPreferences.startPage = AppPreferences.sidebarOrder[sender.indexOfSelectedItem]
+    }
+
+    @objc private func changeLaunchMode(_ sender: NSSwitch) {
+        AppPreferences.showAtLaunch = sender.state == .on
+    }
+
+    func refreshLoginItem() {
+        if page == AppPreferences.settingsPage && loginStatus != loginItem.status {
+            loginFailure = nil
+            render()
+        }
+    }
+
+    @objc private func changeLoginItem(_ sender: NSSwitch) {
+        loginFailure = nil
+        do {
+            if sender.state == .off {
+                try loginItem.unregister()
+            } else if loginItem.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else {
+                try loginItem.register()
+                if loginItem.status == .notFound {
+                    loginFailure = tr("未找到登录项","Login item not found")
+                }
+            }
+        } catch {
+            loginFailure = error.localizedDescription
+        }
+        render()
+    }
+
+    private func pairingCard(_ link: String, deviceCount: Int) -> NSView {
+        var rows = [NSView]()
+        if deviceCount > 0 {
+            let count = tr("已配对 \(deviceCount) 台设备", deviceCount == 1 ? "1 device paired" : "\(deviceCount) devices paired")
+            let devices = ActionButton(count + "  ›") { [weak self] in self?.go(1) }
+            devices.isBordered = false
+            devices.controlSize = .regular
+            devices.font = .systemFont(ofSize: 16, weight: .semibold)
+            devices.image = NSImage(systemSymbolName: "macbook.and.iphone", accessibilityDescription: nil)
+            devices.imagePosition = .imageLeading
+            devices.contentTintColor = .linkColor
+            devices.setAccessibilityLabel(count)
+            let title = addingDevice ? tr("收起", "Collapse") : tr("添加设备", "Add Device")
+            let toggle = ActionButton(title, primary: !addingDevice) { [weak self] in
+                guard let self else { return }
+                self.addingDevice.toggle()
+                if self.addingDevice && !self.pairingCode.isValid && !self.busy {
+                    self.pair()
+                } else {
+                    self.render()
+                }
+            }
+            toggle.image = NSImage(systemSymbolName: addingDevice ? "chevron.up" : "plus", accessibilityDescription: nil)
+            toggle.imagePosition = .imageLeading
+            toggle.setAccessibilityExpanded(addingDevice)
+            rows.append(row(devices, NSView(), toggle))
+        }
+        if deviceCount == 0 || addingDevice {
+            rows.append(pairingGuide(link, showTitle: deviceCount == 0))
+        }
+        let card = box(rows, 18)
+        card.spacing = 8
+        card.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.13).cgColor
+        return card
+    }
+
+    private func pairingGuide(_ link: String, showTitle: Bool) -> NSView {
+        func step(_ number: Int, _ symbol: String, _ text: String) -> NSView {
+            let badge = settingsSymbol("\(number).circle.fill", size: 16)
+            badge.contentTintColor = .systemBlue
+            let icon = settingsSymbol(symbol, size: 14)
+            for image in [badge, icon] {
+                image.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                image.heightAnchor.constraint(equalToConstant: 20).isActive = true
+                image.setAccessibilityElement(false)
+            }
+            let caption = label(text, 13)
+            caption.setAccessibilityLabel("\(number). \(text)")
+            let line = row(badge, icon, caption)
+            line.spacing = 7
+            return line
+        }
+        let steps = box([
+            step(1, "wifi", tr("手机与 Mac 连接同一局域网", "Join your Mac’s network")),
+            step(2, "qrcode.viewfinder", tr("用手机相机或 iOS 客户端扫码", "Scan with Camera or iOS app")),
+            step(3, "number.square", tr("在手机上输入八位配对码", "Enter the 8-digit pairing code"))
+        ], 0)
+        steps.spacing = 8
+
+        func generate(_ title: String) -> NSButton {
+            ActionButton(title, primary: true) { [weak self] in self?.pair() }
+        }
+        let actions: NSStackView
+        switch pairingCode {
+        case .active(let pin, _):
+            let code = label(pin)
+            code.font = .monospacedDigitSystemFont(ofSize: 24, weight: .bold)
+            code.isSelectable = true
+            let activeCode = box([code, timerText], 0)
+            activeCode.spacing = 2
+            actions = row(activeCode, NSView())
+            code.setContentCompressionResistancePriority(.required, for: .horizontal)
+        case .generating:
+            actions = row(hint(tr("正在生成配对码…", "Generating code…")), NSView())
+        case .idle:
+            actions = row(generate(tr("生成配对码", "Generate Code")), NSView())
+        case .expired:
+            actions = row(hint(tr("配对码已过期", "Code expired")), generate(tr("重新生成", "Regenerate")), NSView())
+        case .failed:
+            actions = row(generate(tr("重试", "Retry")), NSView())
+        }
+
+        var guide: [NSView] = [steps, actions]
+        if showTitle { guide.insert(label(tr("连接手机", "Pair Phone"), 17, .semibold), at: 0) }
+        let info = box(guide, 0)
+        info.spacing = 12
+        let qrSize: CGFloat = 138, inset: CGFloat = 10
+        let image = qr(link, qrSize)
+        image.setAccessibilityLabel(tr("手机配对二维码", "Phone pairing QR code"))
+        let pad = box([image], inset)
+        pad.layer?.backgroundColor = NSColor.white.cgColor
+        let body = row(info, pad)
+        info.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -(qrSize + 2 * inset + body.spacing)).isActive = true
+        return body
     }
 
     private func render(){
         countdowns.removeAll()
         let devices=gateway["devices"] as? [Object] ?? []
         title.stringValue=names[page]
-        state.stringValue=running ? "●  服务运行中":"●  服务未开启"
+        state.stringValue=running ? tr("●  服务运行中","●  Running"):tr("●  服务未开启","●  Stopped")
         state.textColor=running ? .systemGreen:.secondaryLabelColor
         for (i, button) in buttons.enumerated() { button.select(i == page) }
         let c=status["config"] as? Object ?? [:], t=status["webTls"] as? Object ?? [:]
-        footer.stringValue="\(c["name"] ?? "我的 Mac")\nCodex Remote \(status["version"] ?? "")"
+        footer.stringValue="\(c["name"] ?? tr("我的 Mac","My Mac"))\nCodex Remote \(status["version"] ?? "")"
         let useTLS=t["enabled"] as? Bool == true
         let heading:(String)->NSTextField={label($0,16,.semibold)}
         var content=[NSView]()
         switch page{
+        case AppPreferences.settingsPage:
+            state.stringValue = tr("仅限本机","This Mac only")
+            state.textColor = .secondaryLabelColor
+            content = preferenceViews()
         case 5:
-            state.stringValue = "仅限本机"
+            state.stringValue = tr("仅限本机","This Mac only")
             state.textColor = .secondaryLabelColor
             content = accountViews()
         case 0:
             if running,let address=gateway["webAddress"] as? String{
                 let link = gateway["pairingURL"] as? String ?? address
-                var intro:[NSView]=[heading("连接手机"),hint("用手机相机或 iOS 客户端扫码，\n再输入八位配对码。")]
-                if let value=gateway["fingerprint"] as? String {
-                    let fingerprint = label("指纹  \(value.prefix(8))…\(value.suffix(8))",12,.medium)
-                    fingerprint.toolTip = value
-                    intro.append(fingerprint)
-                }
-                if !pin.isEmpty{
-                    let code=label(pin,25,.bold,.systemBlue)
-                    code.font = .monospacedDigitSystemFont(ofSize:25,weight:.bold)
-                    code.isSelectable=true
-                    intro += [code,timerText]
-                }
-                intro.append(row(ActionButton("生成配对码",primary:true){[weak self] in self?.pair()},NSView()))
-                let pad=box([qr(link,164)],10)
-                pad.layer?.backgroundColor=NSColor.white.cgColor
-                let info=box(intro,0)
-                let pair=box([row(info,pad)],21)
-                info.widthAnchor.constraint(equalTo:pair.widthAnchor,constant: -236).isActive=true
-                pair.layer?.backgroundColor=NSColor.systemBlue.withAlphaComponent(0.13).cgColor
+                let pair = pairingCard(link, deviceCount: devices.count)
                 let url=label(address,13,.medium)
                 url.isSelectable=true
-                content=[pair,heading("连接信息"),box([
-                    row(label("网页地址"),NSView(),url,ActionButton("复制"){NSPasteboard.general.clearContents();NSPasteboard.general.setString(address,forType:.string)}),
-                    row(label("配对链接"),NSView(),ActionButton("复制链接"){NSPasteboard.general.clearContents();NSPasteboard.general.setString(link,forType:.string)}),
-                    row(label("访问密码"),NSView(),ActionButton(password ? "已开启  ›":"未开启  ›"){[weak self] in self?.go(3)}),
-                    row(label("网页协议"),NSView(),ActionButton(useTLS ? "HTTPS  ›":"HTTP  ›"){[weak self] in self?.go(4)})]),
-                    row(hint("关闭窗口后，服务仍在菜单栏运行。"),NSView(),ActionButton("停止服务"){[weak self] in self?.submit("stop",[:])})]
+                let details = box([
+                    row(label(tr("网页地址","Web address")),NSView(),url,ActionButton(tr("复制","Copy")){NSPasteboard.general.clearContents();NSPasteboard.general.setString(address,forType:.string)}),
+                    row(label(tr("配对链接","Pairing link")),NSView(),ActionButton(tr("复制链接","Copy Link")){NSPasteboard.general.clearContents();NSPasteboard.general.setString(link,forType:.string)}),
+                    row(label(tr("访问密码","Password")),NSView(),ActionButton(password ? tr("已开启  ›","On  ›"):tr("未开启  ›","Off  ›")){[weak self] in self?.go(3)}),
+                    row(label(tr("网页协议","Web Protocol")),NSView(),ActionButton(useTLS ? "HTTPS  ›":"HTTP  ›"){[weak self] in self?.go(4)})],16)
+                details.spacing = 10
+                content=[pair,heading(tr("连接信息","Connection Details")),details,
+                    row(hint(tr("关闭窗口后，服务仍在菜单栏运行。","The service stays on when you close this window.")),NSView(),ActionButton(tr("停止服务","Stop Service")){[weak self] in self?.submit("stop",[:])})]
             }else{
                 let icon=NSImageView()
                 icon.image=NSImage(contentsOfFile:"mac/settings/brand.svg")
                 icon.imageScaling = .scaleProportionallyUpOrDown
                 icon.heightAnchor.constraint(equalToConstant:76).isActive=true
-                let h=heading("远程连接未开启"),p=hint("选择 Mac 的网络接口，即可连接手机。")
+                let h=heading(tr("远程连接未开启","Remote access is off")),p=hint(tr("选择 Mac 的网络接口，即可连接手机。","Select a network interface to connect your phone."))
                 h.alignment = .center;p.alignment = .center
-                let button=ActionButton("前往局域网设置",primary:true){[weak self] in self?.go(2)}
+                let button=ActionButton(tr("前往局域网设置","Open Network Settings"),primary:true){[weak self] in self?.go(2)}
                 let l=NSView(),r=NSView()
                 let actions=row(l,button,r)
                 l.widthAnchor.constraint(equalTo:r.widthAnchor).isActive=true
@@ -951,49 +1280,49 @@ final class Settings:NSView {
                 let when=DateFormatter.localizedString(from:Date(timeIntervalSince1970:date/1000),dateStyle:.short,timeStyle:.short)
                 let lastSeen = label(when,12,.regular,.secondaryLabelColor)
                 lastSeen.setContentCompressionResistancePriority(.defaultHigh,for:.horizontal)
-                let device = box([label(d["name"] as? String ?? "设备"),lastSeen],0)
+                let device = box([label(d["name"] as? String ?? tr("设备","Device")),lastSeen],0)
                 device.spacing = 4
-                let status = label(online ? "在线":"离线",12,.medium,online ? .systemGreen:.secondaryLabelColor)
+                let status = label(online ? tr("在线","Online"):tr("离线","Offline"),12,.medium,online ? .systemGreen:.secondaryLabelColor)
                 status.setContentCompressionResistancePriority(.required,for:.horizontal)
-                let revoke = ActionButton("撤销") { [weak self] in self?.submit("revoke",["id":key]) }
+                let revoke = ActionButton(tr("撤销","Revoke")) { [weak self] in self?.submit("revoke",["id":key]) }
                 rows.append(row(contentSymbol("iphone.gen3", size: 20),device,NSView(),status,revoke))
             }
-            if rows.isEmpty{rows.append(hint(running ? "暂无已配对设备":"开启服务后可管理已配对设备"))}
-            content=[heading("已配对设备 · \(devices.count)"),box(rows),hint("撤销授权后，该设备必须重新配对才能访问这台 Mac。"),heading("桌面会话"),box([label(desktopState(gateway))])]
+            if rows.isEmpty{rows.append(hint(running ? tr("暂无已配对设备","No paired devices"):tr("开启服务后可管理已配对设备","Start the service to manage paired devices.")))}
+            content=[heading(tr("已配对设备","Paired Devices") + " · \(devices.count)"),box(rows),hint(tr("撤销授权后，该设备必须重新配对才能访问这台 Mac。","Revoked devices must pair again to access this Mac.")),heading(tr("桌面会话","Desktop Session")),box([label(desktopState(gateway))])]
         case 2:
-            var rows:[NSView]=[row(label("网卡"),hosts,ActionButton("刷新"){[weak self] in self?.updateHosts(nil)}),field("webPort","网页端口",String(c["webPort"] as? Int ?? 47832)),row(ActionButton(advanced ? "▾ 高级设置":"▸ 高级设置"){[weak self] in self?.advanced.toggle();self?.render()},NSView())]
+            var rows:[NSView]=[row(label(tr("网卡","Interface")),hosts,ActionButton(tr("刷新","Refresh")){[weak self] in self?.updateHosts(nil)}),field("webPort",tr("网页端口","Web port"),String(c["webPort"] as? Int ?? 47832)),row(ActionButton(advanced ? tr("▾ 高级设置","▾ Advanced"):tr("▸ 高级设置","▸ Advanced")){[weak self] in self?.advanced.toggle();self?.render()},NSView())]
             if advanced{
-                rows += [field("port","网关端口",String(c["port"] as? Int ?? 9443)),field("name","电脑名称",c["name"] as? String ?? "Mac"),field("binary","Codex 路径",c["codexBinary"] as? String ?? "","自动检测"),all]
-                if all.state == .off {rows.append(field("ids","授权聊天 ID",(c["threads"] as? [Object] ?? []).compactMap{$0["id"] as? String}.joined(separator:" "),"用空格分隔"))}
+                rows += [field("port",tr("网关端口","Gateway port"),String(c["port"] as? Int ?? 9443)),field("name",tr("电脑名称","Mac name"),c["name"] as? String ?? "Mac"),field("binary",tr("Codex 路径","Codex path"),c["codexBinary"] as? String ?? "",tr("自动检测","Automatic")),all]
+                if all.state == .off {rows.append(field("ids",tr("授权聊天 ID","Chat IDs"),(c["threads"] as? [Object] ?? []).compactMap{$0["id"] as? String}.joined(separator:" "),tr("用空格分隔","Separate with spaces")))}
             }
-            rows.append(hint("启动时会尝试恢复上次使用的地址。HTTP 会明文传输数据，请仅在可信的私人网络中使用。"))
-            rows.append(row(ActionButton(running ? "应用设置并生成新码":"启用局域网访问",primary:true){[weak self] in self?.apply()},NSView()))
-            content=[row(contentSymbol("wifi", size: 17),heading("网络接口"),NSView()),hint("选择手机所在网络的 Wi-Fi 或以太网地址。"),box(rows)]
+            rows.append(hint(tr("启动时会尝试恢复上次使用的地址。HTTP 会明文传输数据，请仅在可信的私人网络中使用。","At launch, the app tries to reuse the last address. HTTP sends data in plain text. Use only on trusted private networks.")))
+            rows.append(row(ActionButton(running ? tr("应用设置并生成新码","Apply and Generate Code"):tr("启用局域网访问","Enable LAN Access"),primary:true){[weak self] in self?.apply()},NSView()))
+            content=[row(contentSymbol("wifi", size: 17),heading(tr("网络接口","Network Interface")),NSView()),hint(tr("选择手机所在网络的 Wi-Fi 或以太网地址。","Choose a Wi-Fi or Ethernet address on the same network as your phone.")),box(rows)]
         case 3:
-            var rows:[NSView]=[requirePassword,hint(password ? "已开启 · 更改密码后所有浏览器需要重新登录。":"未开启 · 当前仅需设备配对。")]
+            var rows:[NSView]=[requirePassword,hint(password ? tr("已开启 · 更改密码后所有浏览器需要重新登录。","Enabled. Changing the password signs out all browsers."):tr("未开启 · 当前仅需设备配对。","Off. Only device pairing is required."))]
             if requirePassword.state == .on{
-                rows += [field("password","访问密码","","至少 12 个字符"),field("password2","确认密码","","再次输入"),field("origin","公网地址",status["publicOrigin"] as? String ?? "","可选，填写 HTTP 或 HTTPS 地址"),hint("保存会重启服务。HTTP 会明文传输密码。请勿直接映射局域网或管理端口。")]
+                rows += [field("password",tr("访问密码","Password"),"",tr("至少 12 个字符","At least 12 characters")),field("password2",tr("确认密码","Confirm"),"",tr("再次输入","Repeat password")),field("origin",tr("公网地址","Public URL"),status["publicOrigin"] as? String ?? "",tr("可选，填写 HTTP 或 HTTPS 地址","Optional HTTP or HTTPS URL")),hint(tr("保存会重启服务。HTTP 会明文传输密码。请勿直接映射局域网或管理端口。","Saving restarts the service. HTTP sends passwords in plain text. Do not expose LAN or management ports directly."))]
             }
             if password || requirePassword.state == .on{
-                rows.append(row(ActionButton(requirePassword.state == .off ? "确认关闭访问密码":"保存访问密码",primary:true){[weak self] in
+                rows.append(row(ActionButton(requirePassword.state == .off ? tr("确认关闭访问密码","Disable Password"):tr("保存访问密码","Save Password"),primary:true){[weak self] in
                     guard let self else{return}
                     if self.requirePassword.state == .off{self.submit("password",["action":"disable"]);return}
-                    guard self.value("password")==self.value("password2") else{self.notice.stringValue="两次输入的密码不一致";return}
+                    guard self.value("password")==self.value("password2") else{self.notice.stringValue=tr("两次输入的密码不一致","Passwords do not match");return}
                     self.submit("password",["action":"set","password":self.value("password"),"origin":self.value("origin")])
                 },NSView()))
             }
-            content=[row(contentSymbol("lock", size: 18),heading("二次验证"),NSView()),hint("开启后，已配对的设备也需要密码才能访问聊天。"),box(rows)]
+            content=[row(contentSymbol("lock", size: 18),heading(tr("二次验证","Password Verification")),NSView()),hint(tr("开启后，已配对的设备也需要密码才能访问聊天。","Require a password to access chats on paired devices.")),box(rows)]
         default:
-            var rows:[NSView]=[tls,hint(useTLS ? "当前使用 HTTPS · 证书由你自行管理":"当前使用 HTTP · 密码、配对凭据及聊天内容会明文传输。")]
+            var rows:[NSView]=[tls,hint(useTLS ? tr("当前使用 HTTPS · 证书由你自行管理","HTTPS enabled. You manage the certificate."):tr("当前使用 HTTP · 密码、配对凭据及聊天内容会明文传输。","HTTP sends passwords, pairing credentials and chats in plain text."))]
             if tls.state == .on{
-                rows += [field("cert","PEM 证书链",t["cert"] as? String ?? "",choose:true),field("key","PEM 私钥",t["key"] as? String ?? "",choose:true),field("domain","证书域名",t["domain"] as? String ?? "","可选，不含协议或端口")]
+                rows += [field("cert",tr("PEM 证书链","PEM chain"),t["cert"] as? String ?? "",choose:true),field("key",tr("PEM 私钥","PEM key"),t["key"] as? String ?? "",choose:true),field("domain",tr("证书域名","Domain"),t["domain"] as? String ?? "",tr("可选，不含协议或端口","Optional, without protocol or port"))]
                 if let cert=gateway["webFingerprint"] as? String{let detail=hint("SHA-256  "+cert);detail.isSelectable=true;rows.append(detail)}
             }
-            rows.append(row(ActionButton("应用网页协议",primary:true){[weak self] in
+            rows.append(row(ActionButton(tr("应用网页协议","Apply Web Protocol"),primary:true){[weak self] in
                 guard let self else{return}
                 self.submit("web-tls",["enabled":self.tls.state == .on,"cert":self.value("cert"),"key":self.value("key"),"domain":self.value("domain")])
             },NSView()))
-            content=[row(contentSymbol("checkmark.shield", size: 18),heading("网页协议"),NSView()),hint("更换协议或域名后，请用新地址重新配对。"),box(rows)]
+            content=[row(contentSymbol("checkmark.shield", size: 18),heading(tr("网页协议","Web Protocol")),NSView()),hint(tr("更换协议或域名后，请用新地址重新配对。","Pair again using the new address after changing the protocol or domain.")),box(rows)]
         }
         let view=box(content,0)
         card?.removeFromSuperview()
@@ -1008,15 +1337,15 @@ final class Settings:NSView {
 final class WakeEditor: NSView {
     let mode = NSPopUpButton(), weekday = NSPopUpButton(), hours = NSPopUpButton()
     let time = NSDatePicker()
-    private static let days = ["周日","周一","周二","周三","周四","周五","周六"]
+    private static var days: [String] { [tr("周日","Sunday"),tr("周一","Monday"),tr("周二","Tuesday"),tr("周三","Wednesday"),tr("周四","Thursday"),tr("周五","Friday"),tr("周六","Saturday")] }
     private static let kinds = ["off","daily","weekly","interval"]
     init(_ schedule:Object) {
         super.init(frame:NSRect(x:0,y:0,width:300,height:84))
-        mode.addItems(withTitles:["关闭","每天","每周","固定间隔"])
+        mode.addItems(withTitles:[tr("关闭","Off"),tr("每天","Daily"),tr("每周","Weekly"),tr("固定间隔","Interval")])
         mode.selectItem(at:Self.kinds.firstIndex(of:schedule["kind"] as? String ?? "") ?? 0)
         weekday.addItems(withTitles:Self.days)
         weekday.selectItem(at:schedule["day"] as? Int ?? 1)
-        hours.addItems(withTitles:(1...168).map{"每 \($0) 小时"})
+        hours.addItems(withTitles:(1...168).map{Self.interval($0)})
         hours.selectItem(at:(schedule["hours"] as? Int ?? 5)-1)
         time.datePickerElements = .hourMinute
         time.datePickerStyle = .textFieldAndStepper
@@ -1054,10 +1383,13 @@ final class WakeEditor: NSView {
         }
         return record
     }
+    private static func interval(_ h: Int) -> String {
+        tr("每 \(h) 小时", h == 1 ? "Hourly" : "Every \(h) hours")
+    }
     static func summary(_ schedule:Object) -> String {
-        if let h = schedule["hours"] as? Int { return "每 \(h) 小时" }
+        if let h = schedule["hours"] as? Int { return interval(h) }
         let day = schedule["day"] as? Int
-        let frequency = day.flatMap { days.indices.contains($0) ? "每" + days[$0] : nil } ?? "每天"
+        let frequency = day.flatMap { days.indices.contains($0) ? tr("每","Every ") + days[$0] : nil } ?? tr("每天","Daily")
         return frequency + " " + (schedule["time"] as? String ?? "")
     }
 }
@@ -1068,7 +1400,7 @@ final class WakePicker: NSView {
     private var choices = [(String,NSButton)]()
     var ids: [String] { choices.compactMap { $0.1.state == .on ? $0.0 : nil } }
     var selectionChanged: ((Int)->Void)?
-    private let all = NSButton(checkboxWithTitle:"全选",target:nil,action:nil)
+    private let all = NSButton(checkboxWithTitle:tr("全选","Select All"),target:nil,action:nil)
 
     init(_ accounts:[Object], immediate:Bool, task:Object? = nil) {
         let selected = Set(task?["ids"] as? [String] ?? [])
@@ -1079,9 +1411,9 @@ final class WakePicker: NSView {
         let offset:CGFloat = immediate ? 0 : 88
         if let editor {
             name.frame = NSRect(x:0,y:height+126,width:340,height:26)
-            name.placeholderString = "任务名称（留空自动命名）"
+            name.placeholderString = tr("任务名称（留空自动命名）","Task name (optional)")
             name.stringValue = task?["name"] as? String ?? ""
-            name.setAccessibilityLabel("任务名称")
+            name.setAccessibilityLabel(tr("任务名称","Task name"))
             addSubview(name)
             editor.mode.item(at:0)?.isHidden = true
             addSubview(editor)
@@ -1152,7 +1484,7 @@ private final class MenuQuotaGroup: NSView {
             meters.removeAll()
             let message = label(snapshot.message,12,.regular,.secondaryLabelColor)
             message.frame = NSRect(x:0,y:17,width:bounds.width,height:18)
-            message.toolTip = snapshot.error
+            message.toolTip = snapshot.error.map(serviceMessage)
             subviews = [message]
             return
         }
@@ -1180,7 +1512,7 @@ private final class MenuQuotaView: NSView {
     init(_ title:String, x:CGFloat, width:CGFloat) {
         self.title = title
         super.init(frame:NSRect(x:x,y:0,width:width,height:51))
-        let caption = label(width > 100 ? title + "额度" : title,11,.medium,.secondaryLabelColor)
+        let caption = label(width > 100 ? title + tr("额度"," quota") : title,11,.medium,.secondaryLabelColor)
         caption.frame = NSRect(x:0,y:34,width:width-42,height:16)
         percent.frame = NSRect(x:width-42,y:34,width:42,height:16)
         percent.font = .monospacedDigitSystemFont(ofSize:11,weight:.medium)
@@ -1190,7 +1522,7 @@ private final class MenuQuotaView: NSView {
         bar.controlSize = .small
         bar.maxValue = 100
         bar.frame = NSRect(x:0,y:20,width:width,height:12)
-        bar.setAccessibilityLabel(title + "剩余额度")
+        bar.setAccessibilityLabel(title + tr("剩余额度"," remaining"))
         reset.frame = NSRect(x:0,y:0,width:width,height:15)
         reset.font = .monospacedDigitSystemFont(ofSize:10,weight:.regular)
         [caption,percent,bar,reset].forEach { addSubview($0) }
@@ -1200,13 +1532,13 @@ private final class MenuQuotaView: NSView {
     func update(_ quota: QuotaSnapshot.Window, error: String?) {
         resetAt = error == nil ? quota.reset : nil
         if let error {
-            reset.stringValue = "刷新失败 · 缓存"
-            reset.toolTip = error
+            reset.stringValue = tr("刷新失败 · 缓存","Cached · error")
+            reset.toolTip = serviceMessage(error)
         } else if let resetAt {
             reset.toolTip = DateFormatter.localizedString(from:resetAt,dateStyle:.medium,timeStyle:.short)
             updateCountdown()
         } else {
-            reset.stringValue = "重置时间未知"
+            reset.stringValue = tr("重置时间未知","No reset time")
             reset.toolTip = nil
         }
         let value = quota.remaining
@@ -1214,7 +1546,7 @@ private final class MenuQuotaView: NSView {
         bar.needsDisplay = true
         percent.stringValue = "\(Int(value.rounded()))%"
         percent.textColor = value < 20 ? MenuQuotaBar.color(for:value) : .labelColor
-        toolTip = error ?? "剩余 " + percent.stringValue
+        toolTip = error.map(serviceMessage) ?? tr("剩余 ","Remaining ") + percent.stringValue
     }
 
     func updateCountdown(now:Date = Date()) {
@@ -1225,8 +1557,61 @@ private final class MenuQuotaView: NSView {
 }
 
 extension Settings: NSMenuDelegate {
+    func autoContinueMenuItem() -> NSMenuItem {
+        let title = autoTitle
+        let entry = NSMenuItem(title:title,action:nil,keyEquivalent:"")
+        let heading = label(title,13,.medium)
+        let control = NSSwitch()
+        control.controlSize = .small
+        control.sizeToFit()
+        let rowWidth = max(268, ceil(heading.intrinsicContentSize.width) + control.frame.width + 36)
+        let view = NSView(frame:NSRect(x:0,y:0,width:rowWidth,height:48))
+        control.setFrameOrigin(NSPoint(x:view.bounds.width - 14 - control.frame.width,
+                                      y:floor((view.bounds.height - control.frame.height)/2)))
+        control.autoresizingMask = [.minXMargin]
+        control.target = self
+        control.action = #selector(changeAutoContinue(_:))
+        control.setAccessibilityLabel(title)
+        let detail = label("",11,.regular,.secondaryLabelColor)
+        let width = control.frame.minX - 22
+        heading.frame = NSRect(x:14,y:23,width:width,height:18)
+        detail.frame = NSRect(x:14,y:6,width:width,height:16)
+        for field in [heading,detail] {
+            field.autoresizingMask = [.width]
+            view.addSubview(field)
+        }
+        view.addSubview(control)
+        entry.view = view
+        menuAutoSwitch = control
+        menuAutoDetail = detail
+        updateAutoMenu()
+        return entry
+    }
+
+    private func updateAutoMenu(saving: Bool? = nil, error: String? = nil) {
+        guard let control = menuAutoSwitch, let detail = menuAutoDetail else { return }
+        control.state = (saving ?? autoEnabled) == true ? .on : .off
+        control.isEnabled = autoEnabled != nil && !autoSaving
+        detail.textColor = error == nil ? .secondaryLabelColor : .systemRed
+        if let error {
+            detail.stringValue = serviceMessage(error)
+        } else if autoSaving {
+            detail.stringValue = tr("正在保存…","Saving…")
+        } else if let autoEnabled {
+            let count = autoPending > 0 ? tr("待继续 \(autoPending) · ","Pending \(autoPending) · ") : ""
+            detail.stringValue = autoEnabled
+                ? count + (autoMessage.isEmpty ? tr("已开启","On") : serviceMessage(autoMessage))
+                : tr("自动发送 continue，可能消耗额度","Sends continue and may use quota")
+        } else {
+            detail.stringValue = tr("正在读取…","Loading…")
+        }
+        detail.toolTip = detail.stringValue
+        control.setAccessibilityHelp(detail.stringValue)
+    }
+
     func menuWillOpen(_ menu:NSMenu) {
         openAccountMenu = menu
+        autoContinue()
         menuTimer?.invalidate()
         let timer = Timer(fire:Date().addingTimeInterval(1),interval:1,repeats:true) { [weak self] _ in
             guard let self else { return }
@@ -1235,6 +1620,7 @@ extension Settings: NSMenuDelegate {
                 group.meters.forEach { $0.updateCountdown(now:now) }
             }
             self.loadQuotas()
+            if self.autoEnabled == true { self.autoContinue() }
         }
         menuTimer = timer
         RunLoop.main.add(timer,forMode:.common)
@@ -1260,8 +1646,8 @@ extension Settings: NSMenuDelegate {
     }
 
     private func confirmSwitch(_ id:String, _ name:String, fromMenu:Bool = false) {
-        let title = "切换到 \(name)？"
-        let detail = "切换成功后会自动退出并重新打开正在运行的 Codex 桌面应用（含集成 Codex 的 ChatGPT）。请先保存工作并等待任务完成。"
+        let title = tr("切换到 \(name)？","Switch to \(name)?")
+        let detail = tr("切换成功后会自动退出并重新打开正在运行的 Codex 桌面应用（含集成 Codex 的 ChatGPT）。请先保存工作并等待任务完成。","Switching restarts the running Codex desktop app, including ChatGPT with Codex. Save your work and wait for tasks to finish first.")
         if !fromMenu {
             confirmAction(title,detail,"switch",["id":id])
             return
@@ -1270,8 +1656,8 @@ extension Settings: NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = detail
-        alert.addButton(withTitle:"切换")
-        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:tr("切换","Switch"))
+        alert.addButton(withTitle:tr("取消","Cancel"))
         alert.enableButtonHover()
         if alert.runModal() == .alertFirstButtonReturn { accounts("switch",["id":id]) }
     }
@@ -1282,8 +1668,8 @@ extension Settings: NSMenuDelegate {
         menuQuotas.removeAll()
         let warning = error ?? accountData["warning"] as? String
         if accountRows.isEmpty || warning != nil {
-            let message = warning ?? (accountData["rows"] == nil ? "正在读取账号…" : "暂无已保存账号")
-            menu.insertItem(withTitle:message,action:nil,keyEquivalent:"",at:0)
+            let message = warning ?? (accountData["rows"] == nil ? tr("正在读取账号…","Loading accounts…") : tr("暂无已保存账号","No saved accounts"))
+            menu.insertItem(withTitle:serviceMessage(message),action:nil,keyEquivalent:"",at:0)
         }
         for account in accountRows.reversed() {
             guard let id = account["id"] as? String, let name = account["label"] as? String else { continue }
@@ -1295,13 +1681,13 @@ extension Settings: NSMenuDelegate {
             let display = parts.count >= 3 ? parts.dropLast().joined(separator:" · ") : name
             let entry = NSMenuItem(title:display,action:nil,keyEquivalent:"")
             let view = NSView(frame:NSRect(x:0,y:0,width:268,height:92))
-            let title = label(pending ? "当前 · " + display : display,13,.semibold)
+            let title = label(pending ? tr("当前 · ","Current · ") + display : display,13,.semibold)
             title.lineBreakMode = .byTruncatingMiddle
             title.toolTip = display
             title.frame = NSRect(x:14,y:64,width:240,height:19)
             view.addSubview(title)
             if needsLogin {
-                let hint = label("请重新登录此账号",12,.regular,.secondaryLabelColor)
+                let hint = label(tr("请重新登录此账号","Sign in again"),12,.regular,.secondaryLabelColor)
                 hint.frame = NSRect(x:14,y:25,width:158,height:18)
                 view.addSubview(hint)
             } else {
@@ -1311,18 +1697,17 @@ extension Settings: NSMenuDelegate {
                 group.update(quotas[id] ?? QuotaSnapshot())
             }
             if active && !pending && !needsLogin {
-                let badge = label("● 当前",12,.semibold,.systemGreen)
+                let badge = label(tr("● 当前","● Active"),12,.semibold,.systemGreen)
                 badge.alignment = .center
                 badge.frame = NSRect(x:198,y:25,width:60,height:18)
                 view.addSubview(badge)
             } else {
-                let button = ActionButton(needsLogin ? "重新登录…" : pending ? "应用" : "切换") { [weak self, weak menu] in
+                let button = ActionButton(needsLogin ? tr("重新登录…","Sign In…") : pending ? tr("应用","Apply") : tr("切换","Switch")) { [weak self, weak menu] in
                     menu?.cancelTracking()
                     DispatchQueue.main.async {
                         if needsLogin {
                             guard let self else { return }
-                            self.window?.makeKeyAndOrderFront(nil)
-                            NSApp.activate(ignoringOtherApps:true)
+                            self.owner?.show()
                             self.showingTasks = false
                             self.go(5)
                             self.accounts("login")
@@ -1335,7 +1720,7 @@ extension Settings: NSMenuDelegate {
                 }
                 button.controlSize = .small
                 button.frame = NSRect(x:needsLogin ? 172 : 198,y:21,width:needsLogin ? 86 : 60,height:26)
-                if pending && !needsLogin { button.toolTip = "应用新登录" }
+                if pending && !needsLogin { button.toolTip = tr("应用新登录","Use Login") }
                 button.isEnabled = !refreshing && (needsLogin || warning == nil) && !loggingIn && !waking && pendingAction == nil
                 view.addSubview(button)
             }

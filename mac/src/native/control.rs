@@ -1,5 +1,5 @@
 // Local Codex app-server: WebSocket over a user-private Unix socket. This
-// client only subscribes to an already loaded, active thread on its owner.
+// client only operates on threads already loaded by their owner.
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
@@ -17,7 +17,13 @@ impl Control {
         if !target.parent().is_some_and(|p| private(p, false)) || !private(&target, true) {
             return Err(failure());
         }
-        let stream = UnixStream::connect(target).await.map_err(|_| failure())?;
+        let stream = UnixStream::connect(target).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                err(410, "直连服务已退出")
+            } else {
+                failure()
+            }
+        })?;
         if stream.peer_cred().map_err(|_| failure())?.uid() != unsafe { libc::getuid() } {
             return Err(failure());
         }
@@ -215,9 +221,170 @@ impl Control {
     }
 }
 
+// Use the owner only if it independently confirms recovery and the same
+// terminal turn. After a failed turn the live status may be systemError.
+pub(crate) struct Continuation {
+    client: Control,
+    id: String,
+}
+
+impl Continuation {
+    pub(crate) async fn prepare(id: &str, turn: &str, workspace: &str) -> Api<Option<Self>> {
+        let path = accounts::desktop_home()?.join("app-server-control/app-server-control.sock");
+        Self::prepare_at(&path, id, turn, workspace).await
+    }
+
+    async fn prepare_at(path: &Path, id: &str, turn: &str, workspace: &str) -> Api<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        timeout(Duration::from_secs(10), async {
+            let mut client = match Control::connect(path).await {
+                // A stopped daemon may leave its socket node behind. Do not
+                // unlink it or treat its presence as an active connection.
+                Err(Failure(410, _)) => return Ok(None),
+                result => result?,
+            };
+            if !client.loaded(id).await? {
+                return Ok(None);
+            }
+            let quota = client
+                .request(
+                    "account/rateLimits/read",
+                    json!({"excludeResetCreditDetails":true}),
+                )
+                .await?;
+            if quota["accountId"] != workspace || quota["ordinaryUsageAllowed"] != true {
+                return Err(failure());
+            }
+            let meta = client
+                .request("thread/read", json!({"threadId":id,"includeTurns":false}))
+                .await?;
+            let chat = &meta["thread"];
+            if chat["id"] != id
+                || chat["archived"] == true
+                || chat["canAcceptDirectInput"] == false
+                || !matches!(
+                    chat["status"]["type"].as_str(),
+                    Some("idle" | "systemError")
+                )
+            {
+                return Err(failure());
+            }
+            let page = client
+                .request(
+                    "thread/turns/list",
+                    json!({"threadId":id,"limit":1,
+                "sortDirection":"desc","itemsView":"notLoaded"}),
+                )
+                .await?;
+            let latest = &page["data"][0];
+            if latest["id"] != turn
+                || latest["status"] != "failed"
+                || latest["error"]["codexErrorInfo"] != "usageLimitExceeded"
+            {
+                return Err(failure());
+            }
+            Ok(Some(Self {
+                client,
+                id: id.to_owned(),
+            }))
+        })
+        .await
+        .map_err(|_| failure())?
+    }
+
+    pub(crate) async fn send(mut self) -> bool {
+        let params = json!({"threadId":self.id,"clientUserMessageId":Uuid::new_v4().to_string(),
+            "input":[{"type":"text","text":"continue"}]});
+        matches!(timeout(Duration::from_secs(8),self.client.request("turn/start",params)).await,
+            Ok(Ok(r)) if r["turn"]["id"].is_string() && matches!(r["turn"]["status"].as_str(),Some("inProgress"|"completed")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stale_socket_does_not_block_ordinary_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        identity::private(tmp.path()).unwrap();
+        let path = tmp.path().join("stale.sock");
+        drop(tokio::net::UnixListener::bind(&path).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            Continuation::prepare_at(&path, "chat", "previous", "one")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn continue_checks_live_turn_and_account_before_sending() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        identity::private(tmp.path()).unwrap();
+        let path = tmp.path().join("owner.sock");
+        let socket = tokio::net::UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = tokio::spawn(async move {
+            for case in 0..3 {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(line))) = ws.next().await {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    let result = match frame["method"].as_str().unwrap() {
+                        "initialize" => json!({}),
+                        "initialized" => continue,
+                        "thread/loaded/list" => json!({"data":["chat"]}),
+                        "account/rateLimits/read" => {
+                            json!({"accountId":"one","ordinaryUsageAllowed":true})
+                        }
+                        "thread/read" => {
+                            json!({"thread":{"id":"chat","status":{"type":"systemError"}}})
+                        }
+                        "thread/turns/list" => json!({"data":[{"id":"first","status":"failed",
+                            "error":{"codexErrorInfo":"usageLimitExceeded"}}]}),
+                        "turn/start" => {
+                            assert_eq!(case, 2);
+                            assert_eq!(frame["params"]["threadId"], "chat");
+                            assert_eq!(
+                                frame["params"]["input"],
+                                json!([{"type":"text","text":"continue"}])
+                            );
+                            json!({"turn":{"id":"second","status":"inProgress"}})
+                        }
+                        _ => panic!("unexpected method"),
+                    };
+                    ws.send(Message::Text(
+                        json!({"id":frame["id"],"result":result}).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        assert!(
+            Continuation::prepare_at(&path, "chat", "first", "other")
+                .await
+                .is_err()
+        );
+        assert!(
+            Continuation::prepare_at(&path, "chat", "stale", "one")
+                .await
+                .is_err()
+        );
+        let ready = Continuation::prepare_at(&path, "chat", "first", "one")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ready.send().await);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "installed desktop binary, isolated local SSE provider"]
     async fn desktop_control_stream() {
@@ -359,6 +526,18 @@ stream_max_retries=0
                 if e["method"] == "turn/completed" {
                     assert_eq!(e["params"]["turn"]["id"], turn);
                     assert_eq!(e["params"]["turn"]["status"], "interrupted");
+                    break;
+                }
+            }
+            let next = Continuation {
+                client: Control::connect(&path).await.unwrap(),
+                id: id.to_owned(),
+            };
+            assert!(next.send().await);
+            loop {
+                let event = owner.event().await.unwrap();
+                if event["method"] == "turn/started" {
+                    assert_ne!(event["params"]["turn"]["id"], turn);
                     break;
                 }
             }

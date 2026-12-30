@@ -1,12 +1,13 @@
 import AppKit
 import ApplicationServices
 
-// The bridge only addresses a focused or uniquely matched minimized Codex window. It never posts global
-// keystrokes, activates a window, uses the clipboard or clicks coordinates.
+// Auto-continue can also target a uniquely verified background window. It never posts
+// global keystrokes, activates a window, uses the clipboard or clicks coordinates.
 struct Request: Decodable {
     let title: String
     let anchors: [String]
-    let message: String?
+    var message: String?
+    let autoThreadId: String?
     let previous: Snapshot?
     let followUp: Bool?
     let interrupt: Bool?
@@ -95,17 +96,17 @@ func handle(_ request: Request, observer: Observer? = nil) -> [String:Any] {
     guard AXIsProcessTrusted() else {return ["state":"permission"]}
     let apps=NSRunningApplication.runningApplications(withBundleIdentifier:"com.openai.codex")
     let away=["state":"away"]
-    guard apps.count==1,let app=apps.first,!app.isHidden,!request.title.isEmpty else {return away}
+    let target=request.autoThreadId.flatMap(UUID.init(uuidString:))
+    guard apps.count==1,let app=apps.first,!app.isHidden,target != nil || !request.title.isEmpty else {return away}
     let root=AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(root,0.25)
     // macOS clears AXFocusedWindow when the last window is minimized.
     // Resolve only the matching web area, never raise or unminimize a candidate.
     let active=focused(root)
     let windows=attr(root,"AXWindows") as? [AXUIElement] ?? []
-    let minimizedWindows=windows.filter { attr($0,"AXMinimized") as? Bool == true }
-    var candidates=minimizedWindows
+    var candidates=windows.filter { target != nil || attr($0,"AXMinimized") as? Bool == true }
     if let active, !candidates.contains(where:{CFEqual($0,active)}) { candidates.append(active) }
-    guard !candidates.isEmpty, candidates.count<=12 else{return away}
+    guard !candidates.isEmpty, target != nil || candidates.count<=12 else{return away}
     let mismatch=["state":"mismatch"]
     var page:AXUIElement?, transcript:AXUIElement?, bodies=[AXUIElement]()
     var remaining=3000
@@ -114,7 +115,12 @@ func handle(_ request: Request, observer: Observer? = nil) -> [String:Any] {
         guard remaining>0,depth<60 else{return}
         let r=role(n)
         if r=="AXWebArea" {
-            guard !inside,str(n,"AXTitle")==request.title else{return}
+            guard !inside else{return}
+            if let target, let actual=localThread(n) {
+                guard actual==target else{return}
+            } else {
+                guard !request.title.isEmpty,str(n,"AXTitle")==request.title else{return}
+            }
             if page != nil {remaining=0;return}
             page=n
         } else if r=="AXGroup" && inside {
@@ -132,17 +138,31 @@ func handle(_ request: Request, observer: Observer? = nil) -> [String:Any] {
           let minimized=attr(window,"AXMinimized") as? Bool else{return away}
     if request.checkOpen == true {return ["state":"open","minimized":minimized]}
     guard remaining>0,bodies.count==1,let transcript else{return mismatch}
+    // Without a verifiable local URL we require the unique title and
+    // user-message anchor supplied by the manager. Never downgrade a URL
+    // match to a title match while the window is changing.
+    let exact=target != nil && localThread(page)==target
     let body=bodies[0]
     let editors=kids(body).filter{role($0)=="AXTextArea" && classes($0).contains("ProseMirror")}
     guard editors.count==1 else{return mismatch}
     let editor=editors[0]
+    func editing()->Bool {
+        target != nil && app.isActive && focused(root).map{CFEqual($0,window)} == true &&
+            attr(editor,"AXFocused") as? Bool == true && !idle()
+    }
     func same()->Bool {
+        if editing() {return false}
+        if exact {
+            guard localThread(page)==target else{return false}
+        } else {
+            if let target, let actual=localThread(page), actual != target {return false}
+            guard str(page,"AXTitle")==request.title else{return false}
+        }
         guard !app.isHidden, !app.isTerminated, attr(window,"AXMinimized") as? Bool == minimized,
-              str(page,"AXTitle")==request.title,
               let pageWindow=attr(page,"AXWindow"),CFEqual(pageWindow,window),
               let transcriptWindow=attr(transcript,"AXWindow"),CFEqual(transcriptWindow,window),
               kids(body).contains(where:{CFEqual($0,editor)}),let owner=attr(editor,"AXWindow"),CFEqual(owner,window) else{return false}
-        if minimized {
+        if minimized || target != nil {
             let current=attr(root,"AXWindows") as? [AXUIElement] ?? []
             return current.contains{CFEqual($0,window)}
         }
@@ -185,7 +205,9 @@ func handle(_ request: Request, observer: Observer? = nil) -> [String:Any] {
     }
     for item in kids(transcript).suffix(4){collect(item,0)}
     let anchors=Set(request.anchors.map(norm).filter{!$0.isEmpty})
-    guard let latest=users.last, anchors.contains(latest),same() else{return mismatch}
+    if editing() {return ["state":"userActive"]}
+    let latest=users.last
+    guard exact || latest.map(anchors.contains)==true, same() else{return mismatch}
     if request.interrupt == true {
         let controls=stops()
         guard request.message==nil,request.followUp != true,controls.count==1,
@@ -211,7 +233,7 @@ func handle(_ request: Request, observer: Observer? = nil) -> [String:Any] {
         } else if ["发送","Send"].contains(label) { return "sent" }
         return nil
     }
-    guard !message.isEmpty,message.utf16.count<=32000,request.anchors.first.map(norm)==latest,
+    guard !message.isEmpty,message.utf16.count<=32000,exact || request.anchors.first.map(norm)==latest,
           same(),empty(),busy()==followUp,!buttons().contains(where:{action(name($0)) != nil}) else{return ["state":"occupied"]}
     guard AXUIElementSetAttributeValue(editor,"AXValue" as CFString,message as CFString) == .success else{return ["state":"editFailed"]}
     for _ in 0..<20 {
@@ -253,12 +275,131 @@ func respond(_ request:Request) -> [String:Any] {
         observer.wait(until:until)
     }
 }
+// Only the native auto-continue session can navigate. Require an exact
+// local thread URL on a sidebar link, never a link in the conversation.
+func localThread(_ node: AXUIElement) -> UUID? {
+    guard let url = attr(node,"AXURL") as? URL, url.scheme == "app", url.host == "-",
+          url.pathComponents.count == 3, url.pathComponents[1] == "local" else { return nil }
+    return UUID(uuidString:url.lastPathComponent)
+}
+
+func idle() -> Bool {
+    guard let any = CGEventType(rawValue: UInt32.max) else {return false}
+    return CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:any) >= 30
+}
+
+struct Sidebar {
+    let current: UUID
+    let links: [UUID:AXUIElement]
+    static func read(_ window:AXUIElement) -> Sidebar? {
+        var current: UUID?, links = [UUID:AXUIElement]()
+        var budget = 2500
+        func walk(_ node:AXUIElement, _ depth:Int, _ inSidebar:Bool) {
+            budget -= 1
+            guard budget > 0, depth < 55 else {return}
+            let type = role(node)
+            if type == "AXWebArea" {
+                if current != nil {budget=0;return}
+                current = localThread(node)
+                guard current != nil else {return}
+            }
+            if type == "AXLink" {
+                if inSidebar, let id=localThread(node) {
+                    if links[id] != nil {budget=0;return}
+                    links[id] = node
+                }
+                return
+            }
+            guard ["AXWindow","AXGroup","AXScrollArea","AXSplitGroup","AXWebArea","AXList","AXRow","AXOutline"].contains(type) else {return}
+            let css = classes(node)
+            guard !css.contains("electron:transcript-description-color"),
+                  !css.contains(where:{$0.hasPrefix("ComposerLayoutBody-")}) else {return}
+            let sidebar = inSidebar || css.contains(where:{$0.hasPrefix("sidebar-")})
+            for child in kids(node) {walk(child,depth+1,sidebar)}
+        }
+        walk(window,0,false)
+        guard budget > 0, let current else {return nil}
+        return Sidebar(current:current,links:links)
+    }
+}
+
+func output(_ result:[String:Any]) {
+    let data=try! JSONSerialization.data(withJSONObject:result)
+    print(String(decoding:data,as:UTF8.self))
+    fflush(stdout)
+}
+
+// Stay in the same process from preview until the manager rechecks the
+// queue, account, latest turn and opt-in. EOF means cancellation.
+func autoContinue(_ request:Request) {
+    guard let target = request.autoThreadId.flatMap(UUID.init(uuidString:)),
+          request.previous == nil, request.message == nil, request.interrupt != true,
+          request.followUp != true, request.checkOpen != true else {
+        output(["state":"invalid"]);return
+    }
+    // Electron can expose only the window shell until an accessibility
+    // client requests its web contents. Do not raise or focus the window.
+    if AXIsProcessTrusted() {
+        let apps=NSRunningApplication.runningApplications(withBundleIdentifier:"com.openai.codex")
+        if apps.count==1,let app=apps.first,!app.isHidden {
+            let root=AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(root,0.25)
+            if attr(root,"AXManualAccessibility") as? Bool != true,
+               AXUIElementSetAttributeValue(root,"AXManualAccessibility" as CFString,kCFBooleanTrue) == .success {
+                usleep(200000)
+            }
+        }
+    }
+    var frame = handle(request)
+    var restore: (() -> Void)?
+    defer {restore?()}
+    if frame["state"] as? String == "away", AXIsProcessTrusted() {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier:"com.openai.codex")
+        guard apps.count == 1, let app=apps.first, !app.isHidden else {output(frame);return}
+        let root=AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root,0.25)
+        guard let window=focused(root), attr(window,"AXMinimized") as? Bool == false else {output(frame);return}
+        func unchanged() -> Bool {
+            idle() && !app.isTerminated && !app.isHidden && focused(root).map{CFEqual($0,window)} == true
+        }
+        guard idle() else {output(["state":"userActive"]);return}
+        guard let sidebar=Sidebar.read(window), sidebar.current != target,
+              sidebar.links[sidebar.current] != nil, let link=sidebar.links[target],
+              localThread(link)==target, unchanged(),
+              AXUIElementPerformAction(link,kAXPressAction as CFString) == .success else {output(frame);return}
+        restore = {
+            guard unchanged(), let after=Sidebar.read(window),after.current==target,
+                  let back=after.links[sidebar.current],localThread(back)==sidebar.current,unchanged() else {return}
+            _ = AXUIElementPerformAction(back,kAXPressAction as CFString)
+        }
+        let until=ProcessInfo.processInfo.systemUptime + 3
+        repeat {
+            usleep(180000)
+            guard unchanged() else {output(["state":"userActive"]);return}
+            frame=handle(request)
+        } while frame["state"] as? String != "connected" && ProcessInfo.processInfo.systemUptime < until
+    }
+    guard frame["state"] as? String == "connected" else {output(frame);return}
+    let draft=frame["draft"] as? Bool != false, busy=frame["busy"] as? Bool != false
+    output(["state":"connected","draft":draft,"busy":busy])
+    guard !draft, !busy, let line=readLine(),
+          let command=try? JSONDecoder().decode([String:String].self,from:Data(line.utf8)),
+          command == ["message":"continue"] else {return}
+    guard restore == nil || idle() else {output(["state":"changed"]);return}
+    var send = request
+    send.message = "continue"
+    output(handle(send))
+}
+
+let automatic = CommandLine.arguments.dropFirst().elementsEqual(["--auto-continue"])
 while let line=readLine() {
     autoreleasepool{
-        let request=try? JSONDecoder().decode(Request.self,from:Data(line.utf8))
-        let result=request.map(respond) ?? ["state":"invalid"]
-        let data=try! JSONSerialization.data(withJSONObject:result)
-        print(String(decoding:data,as:UTF8.self))
+        guard let request=try? JSONDecoder().decode(Request.self,from:Data(line.utf8)) else {
+            output(["state":"invalid"]);return
+        }
+        if automatic {autoContinue(request)}
+        else if request.autoThreadId == nil {output(respond(request))}
+        else {output(["state":"invalid"])}
     }
-    fflush(stdout)
+    if automatic {break}
 }
