@@ -1564,7 +1564,7 @@ extension Settings: NSMenuDelegate {
         let control = NSSwitch()
         control.controlSize = .small
         control.sizeToFit()
-        let rowWidth = max(268, ceil(heading.intrinsicContentSize.width) + control.frame.width + 36)
+        let rowWidth = max(268, ceil(heading.intrinsicContentSize.width) + control.frame.width + 44)
         let view = NSView(frame:NSRect(x:0,y:0,width:rowWidth,height:48))
         control.setFrameOrigin(NSPoint(x:view.bounds.width - 14 - control.frame.width,
                                       y:floor((view.bounds.height - control.frame.height)/2)))
